@@ -1,0 +1,315 @@
+/// JSON types shared by the daemon and the CLI.
+namespace lb.api
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct JobSpec {
+    pub command: str
+    @std.Json(omit_empty) pub name: Option<str> = .None
+    @std.Json(omit_empty) pub cpus: Option<u32> = .None
+    /// Whole GPUs (1, 2, ...) or a share of one (0.5).
+    @std.Json(omit_empty) pub gpus: Option<Gpus> = .None
+    @std.Json(omit_empty) pub mem_mb: Option<u64> = .None
+    @std.Json(omit_empty) pub gpu_mem_mb: Option<u64> = .None
+    /// Tags the host must have (`requires`, a keyword in Blood).
+    @std.Json(omit_empty, rename: "requires") pub require: Vec<str> = []
+    @std.Json(omit_empty) pub env: Map<str, str> = Map.new()
+    /// Like `env`, but never written to disk or shown.
+    @std.Json(omit_empty) pub secrets: Option<Secrets> = .None
+    @std.Json(omit_empty) pub repo: Option<str> = .None
+    @std.Json(omit_empty) pub rev: Option<str> = .None
+    @std.Json(omit_empty) pub snapshot: Option<str> = .None
+    @std.Json(omit_empty) pub cwd: Option<str> = .None
+    @std.Json(omit_empty) pub out: Vec<str> = []
+    @std.Json(omit_empty) pub cache_key: Option<str> = .None
+    @std.Json(omit_empty) pub timeout_secs: Option<u64> = .None
+    @std.Json(omit_empty) pub queue_timeout_secs: Option<u64> = .None
+    @std.Json(omit_empty) pub shard: Option<u32> = .None
+    @std.Json(omit_empty) pub shards: Option<u32> = .None
+    @std.Json(omit_empty) pub retries: Option<u32> = .None
+    @std.Json(omit_empty) pub group: Option<str> = .None
+    @std.Json(omit_empty) pub priority: Option<Priority> = .None
+}
+
+pub fn JobSpec.of(move command: str) -> JobSpec { JobSpec { command } }
+
+pub fn JobSpec.cpus_or_1(s: JobSpec) -> u32 { std.num.max(s.cpus ?? 1, 1) }
+
+/// Whole GPUs the job takes for itself (0 for a share).
+pub fn JobSpec.whole_gpus(s: JobSpec) -> u32 {
+    if s.gpus is .Some(g) && g.n >= 1.0 { g.n.to_u32() } else { 0 }
+}
+
+/// The job's share of one GPU in thousandths: `.None` when it shares none, 0 when it only gave
+/// `gpu_mem_mb`.
+pub fn JobSpec.gpu_share_milli(s: JobSpec) -> Option<u32> {
+    if s.gpus is .Some(g) {
+        if g.n >= 1.0 { return .None }
+        if g.n > 0.0 { return .Some(std.num.clamp((g.n * 1000.0 + 0.5).to_u32(), 1, 999)) }
+    }
+    if s.gpu_mem() > 0 { .Some(0) } else { .None }
+}
+
+pub fn JobSpec.mem(s: JobSpec) -> u64 { s.mem_mb ?? 0 }
+pub fn JobSpec.gpu_mem(s: JobSpec) -> u64 { s.gpu_mem_mb ?? 0 }
+pub fn JobSpec.prio(s: JobSpec) -> Priority { s.priority ?? Priority.Normal }
+
+/// A GPU count. Older clients read a whole count as an integer, so 2 is written `2`, not `2.0`.
+@derive(Copy, Eq, Show)
+pub struct Gpus { pub n: f64 }
+
+impl std.Json for Gpus {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let whole = x.n.to_u32()
+        if whole.to_f64() == x.n {
+            std.Json.to_json(whole, mut out, mut at)
+        } else {
+            std.Json.to_json(x.n, mut out, mut at)
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Gpus fails { std.json.Bad } {
+        Gpus { n: std.Json.from_json<f64>(bytes, mut at)? }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Gpus fails { std.json.Bad } {
+        Gpus { n: std.Json.from_json<f64>(bytes, mut at)? }
+    }
+    fn absent() -> Gpus fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "a number", found: .End }
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Priority { Low, Normal, High }
+
+pub const PRIORITIES: [Priority; 3] = [Priority.Low, Priority.Normal, Priority.High]
+
+pub fn Priority.name(p: Priority) -> str {
+    match p { .Low => "low", .Normal => "normal", .High => "high" }
+}
+
+/// What a secret's value is shown as.
+pub const SECRET_MASK: str = "***"
+
+/// `--secret` values. Showing them prints names only.
+@derive(Eq, std.Json)
+@std.Json(transparent)
+pub struct Secrets { pub vars: Map<str, str> }
+
+impl std.Show for Secrets {
+    fn show(s: Secrets, mut out: str) {
+        out.push("{")
+        for i in 0..s.vars.len() {
+            if i > 0 { out.push(", ") }
+            out.push("${s.vars.keys_view()[i]}: $SECRET_MASK")
+        }
+        out.push("}")
+    }
+}
+
+pub fn Secrets.new() -> Secrets { Secrets { vars: Map.new() } }
+
+pub fn Secrets.masked(s: Secrets) -> Secrets {
+    let vars: Map<str, str> = Map.new()
+    for k in s.vars.keys_view() { vars.insert(k.clone(), SECRET_MASK.clone()) }
+    Secrets { vars }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum JobState { Queued, Running, Succeeded, Failed, Cancelled, TimedOut, Error }
+
+pub fn JobState.is_done(s: JobState) -> bool { !(s is .Queued | .Running) }
+
+pub fn JobState.name(s: JobState) -> str {
+    match s {
+        .Queued => "queued"
+        .Running => "running"
+        .Succeeded => "succeeded"
+        .Failed => "failed"
+        .Cancelled => "cancelled"
+        .TimedOut => "timed_out"
+        .Error => "error"
+    }
+}
+
+@derive(std.Json, Show)
+pub struct Job {
+    pub id: str
+    pub spec: JobSpec
+    pub state: JobState
+    pub host: Option<str> = .None
+    pub attempts: u32
+    /// Reruns caused by a daemon restart, which don't use up `retries`.
+    @std.Json(omit_empty) pub restart_reruns: Option<u32> = .None
+    pub hosts_tried: Vec<str> = []
+    @std.Json(omit_empty) pub gpu_ids: Vec<u32> = []
+    @std.Json(omit_empty) pub gpu_vendor: Option<GpuVendor> = .None
+    pub exit_code: Option<i32> = .None
+    @std.Json(omit_empty) pub out_bytes: Option<u64> = .None
+    pub error: Option<str> = .None
+    pub error_kind: Option<str> = .None
+    pub submitted_at: u64
+    pub started_at: Option<u64> = .None
+    pub finished_at: Option<u64> = .None
+    /// Since when the job waits for its host to come back (ms since the epoch), and until when.
+    @std.Json(omit_empty) pub reconnecting_since: Option<u64> = .None
+    @std.Json(omit_empty) pub reconnecting_until: Option<u64> = .None
+}
+
+/// Reruns after a daemon restart that don't count against `retries`.
+pub const FREE_RESTART_RERUNS: u32 = 3
+
+pub fn Job.duration_secs(j: Job) -> Option<f64> {
+    let .Some(end) = j.finished_at else { return .None }
+    let .Some(start) = j.started_at else { return .None }
+    .Some(if end > start { (end - start).to_f64() / 1000.0 } else { 0.0 })
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum HostStatus { Unknown, Online, Offline }
+
+pub fn HostStatus.name(s: HostStatus) -> str {
+    match s { .Unknown => "unknown", .Online => "online", .Offline => "offline" }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WaitingJob {
+    pub id: str
+    @std.Json(omit_empty) pub until: Option<u64> = .None
+}
+
+@derive(std.Json, Show)
+pub struct HostInfo {
+    pub name: str
+    pub ssh: Option<str> = .None
+    pub colab: bool = false
+    /// Tags a job must name to run on this dedicated host; empty when it takes any job.
+    pub opt_in: Vec<str> = []
+    pub os: str
+    pub status: HostStatus
+    pub enabled: bool
+    pub suspect: bool
+    pub cores: Option<u32> = .None
+    pub slots: Option<u32> = .None
+    pub reserve: u32
+    pub used: u32
+    pub running_jobs: u32
+    pub external: u32
+    pub free: u32
+    pub busy: Option<f64> = .None
+    pub mem_free_mb: Option<u64> = .None
+    pub disk_free_mb: Option<u64> = .None
+    pub disk_total_mb: Option<u64> = .None
+    pub disk_low: bool = false
+    pub mem_total_mb: Option<u64> = .None
+    pub mem_reserved_mb: u64 = 0
+    pub load1: Option<f64> = .None
+    pub cpu_pressure: Option<f64> = .None
+    pub overloaded: bool = false
+    pub fallback: bool = false
+    pub uname: Option<str> = .None
+    pub tags: Vec<str>
+    pub tools: Vec<str> = []
+    pub gpus: Vec<GpuInfo> = []
+    pub gpus_free: u32 = 0
+    pub last_error: Option<str> = .None
+    pub last_probe_secs_ago: Option<u64> = .None
+    @std.Json(omit_empty) pub waiting_jobs: Vec<WaitingJob> = []
+    @std.Json(omit_empty) pub left_behind: Vec<str> = []
+    pub idle_workers: u32 = 0
+    pub session_mode: Option<str> = .None
+}
+
+@derive(std.Json, Show)
+pub struct GpuInfo {
+    pub index: u32
+    pub vendor: GpuVendor = GpuVendor.Nvidia
+    pub name: str
+    pub mem_mb: u64
+    pub mem_used_mb: u64
+    pub util: u32
+    pub state: str
+    pub shared_jobs: u32 = 0
+    pub share_used: f64 = 0.0
+    pub mem_room_mb: Option<u64> = .None
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum GpuVendor { Nvidia, Amd, Unknown }
+
+/// Vendors that are also a tag on their hosts.
+pub const TAGGED_VENDORS: [GpuVendor; 2] = [GpuVendor.Nvidia, GpuVendor.Amd]
+
+pub fn GpuVendor.name(v: GpuVendor) -> str {
+    match v { .Nvidia => "nvidia", .Amd => "amd", .Unknown => "unknown" }
+}
+
+pub fn GpuVendor.from_tag(tag: str) -> Option<GpuVendor> {
+    for v in TAGGED_VENDORS { if v.name() == tag { return .Some(v) } }
+    .None
+}
+
+@derive(std.Json, Show)
+pub struct ApiError {
+    pub error: str
+    pub code: str
+}
+
+/// What the daemon did about the jobs that ran when it last stopped.
+@derive(std.Json, Show)
+pub struct Recovery {
+    pub started_ms: u64
+    pub jobs: Vec<RecoveredJob>
+}
+
+@derive(std.Json, Show)
+pub struct RecoveredJob {
+    pub id: str
+    pub host: Option<str> = .None
+    pub state: RecoverState
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum RecoverState { Pending, PickedUp, Unreachable, Rerun, Lost }
+
+pub const HDR_NEXT_OFFSET: str = "x-lb-next-offset"
+pub const HDR_DONE: str = "x-lb-done"
+pub const HDR_STATE: str = "x-lb-state"
+pub const HDR_HOST: str = "x-lb-host"
+pub const HDR_BASE: str = "x-lb-base"
+pub const HDR_VERSION: str = "x-lb-version"
+pub const HDR_BUILD: str = "x-lb-build"
+/// Longest a request may wait for news.
+pub const MAX_WAIT_MS: u64 = 25_000
+
+@derive(std.Json, Show)
+pub struct WatchItem {
+    pub id: str
+    pub offset: u64
+}
+
+@derive(std.Json, Show)
+pub struct WatchRequest {
+    pub jobs: Vec<WatchItem>
+    pub wait_ms: u64 = 0
+}
+
+@derive(std.Json, Show)
+pub struct WatchUpdate {
+    pub id: str
+    /// Base64 of the log bytes from `offset` on.
+    pub data: str
+    pub next_offset: u64
+    pub done: bool
+    pub job: Job
+}
+
+@derive(std.Json, Show)
+pub struct WatchResponse { pub updates: Vec<WatchUpdate> = [] }
+
+/// Milliseconds since the epoch.
+pub fn now_ms() -> u64 needs { std.sys.Clock } { (std.time.wall_ns() / 1_000_000).to_u64() }

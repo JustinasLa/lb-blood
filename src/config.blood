@@ -1,0 +1,341 @@
+/// TOML configuration: daemon settings plus one `[[host]]` table per machine.
+namespace lb.config
+
+/// Default shell for Windows hosts: Git Bash, via its 8.3 path so it needs no quoting from either
+/// cmd or PowerShell.
+pub const WINDOWS_GIT_BASH: str = r"C:\PROGRA~1\Git\bin\bash.exe -s"
+pub const DEFAULT_LISTEN: str = "127.0.0.1:7878"
+/// Tag every host with a usable GPU gets.
+pub const GPU_TAG: str = "gpu"
+/// Tag every Colab host gets.
+pub const COLAB_TAG: str = "colab"
+/// The host key every Colab runtime's sshd uses, pinned in the colab dir.
+pub const COLAB_HOST_KEY_ALIAS: str = "lb-colab"
+/// Key the daemon logs in to Colab runtimes with, in the colab dir.
+pub const COLAB_DAEMON_KEY: str = "daemon_key"
+/// Commands the probe looks for when the config has no `tools` key.
+pub const DEFAULT_TOOLS: [str; 6] = ["cargo", "go", "python3", "node", "docker", "blender"]
+/// Tags lb sets itself, so a tool can't be called this. `nvidia` and `amd` mark hosts with that
+/// vendor's GPUs (see [[lb.api.TAGGED_VENDORS]]).
+const RESERVED_TAGS: [str; 6] = ["linux", "windows", "gpu", "colab", "nvidia", "amd"]
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Os { Linux, Windows }
+
+pub fn Os.name(o: Os) -> str { match o { .Linux => "linux", .Windows => "windows" } }
+
+@derive(std.Json, Show)
+@std.Json(deny_unknown_fields)
+pub struct HostConfig {
+    pub name: str
+    /// ssh alias (from ~/.ssh/config). Leave out for the local machine.
+    pub ssh: Option<str> = .None
+    pub os: Os = Os.Linux
+    /// Command that reads a bash script on stdin. Defaults per OS.
+    pub shell: Option<str> = .None
+    /// Job slots. Defaults to the probed core count.
+    pub slots: Option<u32> = .None
+    pub reserve_cores: u32 = 0
+    /// GPUs jobs may use. Defaults to the GPUs the probe finds (NVIDIA, then AMD); N keeps the
+    /// first N; 0 keeps jobs off this host's GPUs.
+    pub gpus: Option<u32> = .None
+    pub tags: Vec<str> = []
+    pub enabled: bool = true
+    /// Subtract CPU load that isn't ours from the free capacity.
+    pub respect_external_load: bool = true
+    /// Run jobs at low CPU priority (nice 10 and best-effort I/O 7 on Linux, below-normal
+    /// priority class on Windows) so the machine stays usable.
+    pub low_cpu_priority: bool = true
+    /// Remote working root. Defaults to `~/.loadbearer`.
+    pub base_dir: Option<str> = .None
+    /// Size cap in GB for the job caches (`LB_CACHE`) kept on this host; least recently used ones
+    /// are removed past it.
+    pub cache_max_gb: f64 = 20.0
+    /// Idle worker shells kept open so a job starts without a new ssh session. 0 opens one only
+    /// when a job needs it.
+    pub warm_sessions: u32 = 2
+    /// Only take jobs that ask for this host by name or by one of its own tags
+    /// (`--requires colab`). Defaults to on for Colab hosts.
+    pub dedicated: Option<bool> = .None
+    /// Only take a job when no other eligible host has room for it. Defaults to on for the machine
+    /// the daemon runs on (no `ssh`), which also runs the daemon and whatever else lives there.
+    pub fallback: Option<bool> = .None
+    /// A Google Colab runtime that dials in over a reverse ssh tunnel (see `lb colab setup`).
+    /// Leave `ssh` out.
+    pub colab: Option<ColabHost> = .None
+    /// Where `lb colab setup` keeps keys: set by [[parse_at]], never by the file.
+    @std.Json(omit_empty) pub colab_dir: str = ""
+}
+
+@derive(std.Json, Show)
+@std.Json(deny_unknown_fields)
+pub struct ColabHost {
+    /// Port on this machine's loopback where the runtime's tunnel lands.
+    pub port: u16
+    /// Login on the runtime (root on Colab).
+    pub user: str = "root"
+}
+
+/// How to reach a remote host: ssh options, then the destination.
+@derive(Eq, Show)
+pub struct SshDest {
+    pub opts: Vec<str>
+    pub dest: str
+}
+
+pub fn HostConfig.is_local(h: HostConfig) -> bool { h.colab is .None && h.ssh is .None }
+pub fn HostConfig.is_dedicated(h: HostConfig) -> bool { h.dedicated ?? (h.colab is .Some(_)) }
+pub fn HostConfig.is_fallback(h: HostConfig) -> bool { h.fallback ?? h.is_local() }
+
+/// The ssh options and destination, or `.None` for the local machine.
+pub fn HostConfig.ssh_dest(h: HostConfig) -> Option<SshDest> {
+    if h.colab is .Some(c) {
+        let dir = h.colab_dir
+        let opts: Vec<str> = []
+        for o in [
+            "Port=${c.port}",
+            "IdentityFile=$dir/$COLAB_DAEMON_KEY",
+            "IdentitiesOnly=yes",
+            "HostKeyAlias=$COLAB_HOST_KEY_ALIAS",
+            "UserKnownHostsFile=$dir/known_hosts",
+            "StrictHostKeyChecking=yes",
+        ] {
+            opts.push("-o")
+            opts.push(o.clone())
+        }
+        return .Some(SshDest { opts, dest: "${c.user}@127.0.0.1" })
+    }
+    if h.ssh is .Some(a) { .Some(SshDest { opts: [], dest: a.clone() }) } else { .None }
+}
+
+/// What `lb hosts` shows as the way in.
+pub fn HostConfig.ssh_label(h: HostConfig) -> Option<str> {
+    if h.colab is .Some(c) { .Some("colab tunnel :${c.port}") } else { h.ssh.clone() }
+}
+
+/// Tags a job must name to run here when the host is dedicated: its name and its own tags (not os
+/// or gpu).
+pub fn HostConfig.opt_in_tags(h: HostConfig) -> Vec<str> {
+    let t: Vec<str> = [h.name.clone()]
+    for x in h.tags { t.push(x.clone()) }
+    if h.colab is .Some(_) && !t.contains(COLAB_TAG) { t.push(COLAB_TAG.clone()) }
+    t
+}
+
+pub fn HostConfig.shell_cmd(h: HostConfig) -> str {
+    if h.shell is .Some(s) { return s.clone() }
+    // Jobs get the notebook's CUDA and PATH settings.
+    if h.colab is .Some(_) { return ". ~/.lbcolab/env.sh 2>/dev/null; exec bash -s" }
+    match h.os { .Linux => "bash -s", .Windows => WINDOWS_GIT_BASH.clone() }
+}
+
+/// GB to KiB, as `du -k` counts.
+fn gb_to_kb(gb: f64) -> u64 { (std.num.max(gb, 0.0) * 1024.0 * 1024.0).to_u64() }
+
+pub fn HostConfig.cache_max_kb(h: HostConfig) -> u64 { gb_to_kb(h.cache_max_gb) }
+
+pub fn HostConfig.base(h: HostConfig) -> str { h.base_dir.clone() ?? "~/.loadbearer" }
+
+/// Configured tags plus the OS name and the host name, which always count as tags (so
+/// `requires = ["pc"]` pins a job to the host called pc), and `gpu` when `gpus` is set above 0.
+/// (The daemon adds `gpu` for GPUs it finds too.)
+pub fn HostConfig.all_tags(h: HostConfig) -> Vec<str> {
+    let tags = h.tags.clone()
+    let auto: Vec<str> = [h.os.name(), h.name.clone()]
+    if (h.gpus ?? 0) > 0 { auto.push(GPU_TAG.clone()) }
+    if h.colab is .Some(_) { auto.push(COLAB_TAG.clone()) }
+    for t in auto { if !tags.contains(t) { tags.push(t.clone()) } }
+    tags
+}
+
+@derive(std.Json, Show)
+@std.Json(deny_unknown_fields)
+pub struct Config {
+    pub listen: str = "127.0.0.1:7878"
+    /// Bearer token. Required when `listen` is not a loopback address.
+    pub token: Option<str> = .None
+    pub probe_interval_secs: u64 = 10
+    pub probe_timeout_secs: u64 = 20
+    /// Consecutive probe failures before an online host is marked offline.
+    pub offline_after: u32 = 3
+    /// How many times a job is requeued after a transport failure.
+    pub max_retries: u32 = 2
+    /// How long a job whose host dropped its connection mid-run waits for the host to come back,
+    /// to be picked up there, before it runs again elsewhere (0: run it again right away).
+    pub reconnect_secs: u64 = 600
+    /// After a daemon restart, how long a running job waits for its host to be reachable again, to
+    /// be picked up there, before it runs again elsewhere (0: at once).
+    pub unreachable_grace_secs: u64 = 1800
+    pub state_dir: Option<str> = .None
+    /// Largest log a job may write on the daemon, in MB (0: no cap). Past it the log keeps the
+    /// job's first and last output.
+    pub max_log_mb: u64 = 100
+    /// How long finished jobs (with their logs and `--out` files) are kept, in hours.
+    pub history_hours: u64 = 24
+    /// A host with less free space than this (MB) on its `base_dir` filesystem gets no new jobs.
+    pub min_free_disk_mb: u64 = 1024
+    /// Workers delete a host's `--repo` mirrors that no job has used for this many days (0: keep
+    /// them all).
+    pub prune_mirrors_days: u32 = 14
+    /// Size cap, in GB, for the `--here` snapshots kept on the daemon and for those cached on each
+    /// host; least recently used ones go first.
+    pub snapshot_max_gb: f64 = 5.0
+    /// Keys and files for Colab hosts. Defaults to `colab/` next to the config.
+    pub colab_dir: Option<str> = .None
+    /// Commands the probe looks for on each host's job PATH; each one found becomes a tag on that
+    /// host. Defaults to [[DEFAULT_TOOLS]].
+    pub tools: Option<Vec<str>> = .None
+    @std.Json(rename: "host") pub hosts: Vec<HostConfig> = []
+}
+
+pub fn home_dir() -> str needs { std.sys.Env } {
+    // Windows cmd and PowerShell set USERPROFILE, not HOME (Git Bash sets both).
+    std.sys.Env.var_non_empty("HOME") ?? std.sys.Env.var_non_empty("USERPROFILE") ?? "/"
+}
+
+/// Expand a leading `~/` to $HOME.
+pub fn expand_tilde(p: str) -> str needs { std.sys.Env } {
+    if p == "~" { return home_dir() }
+    if p.starts_with("~/") { std.path.join(home_dir(), p[2..].clone()) } else { p.clone() }
+}
+
+pub fn default_config_path() -> str needs { std.sys.Env } {
+    std.path.join(home_dir(), ".config/loadbearer/config.toml")
+}
+
+/// Names and tags end up in shell scripts and file paths, so keep them tame.
+pub fn is_safe_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 || s.starts_with(".") { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn Config.snapshot_max_kb(c: Config) -> u64 { gb_to_kb(c.snapshot_max_gb) }
+
+pub fn parse(text: str) -> Config needs { std.sys.Env, std.sys.Fs } fails { lb.Fail } {
+    parse_at(text, default_config_path())?
+}
+
+/// Parse a config that lives at `path` (relative paths depend on it).
+pub fn parse_at(text: str, path: str) -> Config needs { std.sys.Env, std.sys.Fs } fails { lb.Fail } {
+    let cfg = try {
+        std.json.decode<Config>(toml.encode_json(toml.parse(text)?, false))?
+    } catch {
+        toml.Error { line, col, msg, .. } => fail lb.Fail.new("invalid config TOML: line $line, column $col: $msg")
+        std.json.Bad { field, expected, .. } => {
+            let at = if field is .Some(f) { "`$f`: " } else { "" }
+            fail lb.Fail.new("invalid config TOML: ${at}expected $expected")
+        }
+    }
+    for h in cfg.hosts {
+        if !h.colab_dir.is_empty() { fail lb.Fail.new("invalid config TOML: unknown field `colab_dir` in [[host]]") }
+    }
+    cfg.validate()?
+    let dir = cfg.colab_dir_for(path)
+    for h in mut cfg.hosts { h.colab_dir = dir.clone() }
+    cfg
+}
+
+pub fn load(path: str) -> Config needs { std.sys.Env, std.sys.Fs } fails { lb.Fail } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail lb.Fail.new("cannot read config $path: $kind")
+        std.Malformed { .. } => fail lb.Fail.new("cannot read config $path: not UTF-8 text")
+    }
+    try { parse_at(text, path)? } catch { e => fail e.clone().context("in $path") }
+}
+
+/// Where Colab keys live for a config file at `path` (always absolute: the path ends up in
+/// authorized_keys and ssh options).
+pub fn Config.colab_dir_for(c: Config, path: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let dir = if c.colab_dir is .Some(d) {
+        expand_tilde(d)
+    } else {
+        std.path.join(std.path.parent(path) ?? ".", "colab")
+    }
+    if std.path.is_abs(dir) { return dir }
+    let cwd = std.path.resolve(".") ?? "/"
+    std.path.join(cwd, dir)
+}
+
+/// Where the daemon keeps logs, job history and ssh sockets.
+pub fn Config.state_path(c: Config) -> str needs { std.sys.Env } {
+    if c.state_dir is .Some(d) { expand_tilde(d) } else { std.path.join(home_dir(), ".local/state/loadbearer") }
+}
+
+/// Names a tool can't have: tags lb sets itself, and host names.
+fn Config.reserved_tag(c: Config, t: str) -> bool {
+    for r in RESERVED_TAGS { if r == t { return true } }
+    for h in c.hosts { if h.name == t { return true } }
+    false
+}
+
+/// The commands the probe looks for. A default tool that clashes with a host name is left out (an
+/// explicit one is a config error).
+pub fn Config.probe_tools(c: Config) -> Vec<str> {
+    if c.tools is .Some(t) { return t.clone() }
+    let out: Vec<str> = []
+    for t in DEFAULT_TOOLS { if !c.reserved_tag(t) { out.push(t.clone()) } }
+    out
+}
+
+/// The address to listen on.
+pub fn Config.listen_addr(c: Config) -> std.sys.SocketAddr fails { lb.Fail } {
+    std.sys.SocketAddr.parse(c.listen) ?? fail lb.Fail.new("invalid config TOML: `listen`: \"${c.listen}\" is not an IP:PORT address")
+}
+
+/// 127.0.0.0/8 or ::1.
+pub fn is_loopback(a: std.sys.SocketAddr) -> bool {
+    let ip = a.ip().text()
+    ip.starts_with("127.") || ip == "::1"
+}
+
+fn bad(cond: bool, msg: str) fails { lb.Fail } { if cond { fail lb.Fail.new(msg.clone()) } }
+
+fn has_space(s: str) -> bool {
+    for c in s.chars() { if std.text.is_whitespace(c) { return true } }
+    false
+}
+
+pub fn Config.validate(c: Config) fails { lb.Fail } {
+    let addr = c.listen_addr()?
+    bad(!is_loopback(addr) && (c.token.clone() ?? "").is_empty(),
+        "listen = ${c.listen} is not a loopback address, so `token` is required")?
+    bad(c.probe_interval_secs == 0, "probe_interval_secs must be at least 1")?
+    bad(!(c.snapshot_max_gb >= 0.0 && c.snapshot_max_gb.is_finite()), "snapshot_max_gb must be 0 or more")?
+    bad(c.history_hours == 0, "history_hours must be at least 1")?
+    if c.tools is .Some(tools) {
+        for t in tools {
+            bad(!is_safe_name(t), "tool \"$t\" must use only [A-Za-z0-9_.-]")?
+            bad(c.reserved_tag(t), "tool \"$t\" clashes with a tag lb sets itself (an OS, gpu, nvidia, amd, colab or a host name); remove it from `tools`")?
+        }
+    }
+    let seen: Set<str> = Set.new()
+    let ports: Set<u16> = Set.new()
+    for h in c.hosts {
+        let n = h.name
+        bad(!is_safe_name(n), "host name \"$n\" must use only letters, digits, '-', '_' or '.'")?
+        bad(!seen.insert(n.clone()), "duplicate host name \"$n\"")?
+        for t in h.tags { bad(!is_safe_name(t), "host $n: tag \"$t\" must use only [A-Za-z0-9_.-]")? }
+        if h.ssh is .Some(s) {
+            bad(s.is_empty() || s.starts_with("-") || has_space(s), "host $n: ssh alias \"$s\" is not valid")?
+        }
+        if h.colab is .Some(co) {
+            bad(h.ssh is .Some(_), "host $n: a colab host has no `ssh`")?
+            bad(h.os != Os.Linux, "host $n: colab hosts run Linux")?
+            bad(co.port < 1024, "host $n: colab port must be 1024 or above")?
+            bad(!is_safe_name(co.user), "host $n: colab user \"${co.user}\" is not valid")?
+            bad(!ports.insert(co.port), "colab port ${co.port} is used by two hosts")?
+        }
+        bad(!(h.cache_max_gb >= 0.0 && h.cache_max_gb.is_finite()), "host $n: cache_max_gb must be 0 or more")?
+        if h.slots is .Some(slots) {
+            bad(slots == 0, "host $n: slots must be at least 1")?
+            bad(h.reserve_cores >= slots, "host $n: reserve_cores must be below slots")?
+        }
+    }
+}

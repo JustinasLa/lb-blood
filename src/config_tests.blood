@@ -1,0 +1,125 @@
+namespace lb.config
+
+fn refused(text: str) -> bool needs { std.sys.Env, std.sys.Fs } { (try parse(text)).is_err() }
+
+test "the example config parses" {
+    provide { std.sys.Host } {
+        let cfg = load("examples/config.toml")?
+        assert cfg.hosts.len() == 3
+        let server = cfg.hosts[0].clone()
+        let desktop = cfg.hosts[1].clone()
+        assert server.name == "server" && desktop.name == "desktop"
+        assert server.is_local() && server.is_fallback()
+        assert !desktop.is_fallback()
+        assert server.reserve_cores == 1
+        assert server.shell_cmd() == "bash -s"
+        assert desktop.ssh == .Some("my-desktop")
+        assert desktop.os == Os.Windows
+        assert desktop.shell_cmd() == WINDOWS_GIT_BASH
+        assert desktop.all_tags().contains("windows")
+    }
+}
+
+test "defaults" {
+    provide { std.sys.Host } {
+        let cfg = parse("[[host]]\nname = \"a\"\n")?
+        assert cfg.listen == DEFAULT_LISTEN
+        assert cfg.probe_interval_secs == 10
+        assert cfg.reconnect_secs == 600
+        assert cfg.unreachable_grace_secs == 1800
+        assert cfg.history_hours == 24
+        assert refused("history_hours = 0\n[[host]]\nname = \"a\"\n")
+        assert cfg.token is .None
+        let h = cfg.hosts[0].clone()
+        assert h.os == Os.Linux
+        assert h.enabled && h.respect_external_load && h.low_cpu_priority
+        assert !parse("[[host]]\nname='a'\nlow_cpu_priority=false\n")?.hosts[0].low_cpu_priority
+        assert h.slots is .None
+        assert h.base() == "~/.loadbearer"
+        assert h.cache_max_kb() == 20 * 1024 * 1024
+        let c = parse("[[host]]\nname='a'\ncache_max_gb=5\n[[host]]\nname='b'\ncache_max_gb=0.5\n")?
+        assert c.hosts[0].cache_max_kb() == 5 * 1024 * 1024
+        assert c.hosts[1].cache_max_kb() == 512 * 1024
+        assert c.snapshot_max_kb() == 5 * 1024 * 1024
+        assert parse("snapshot_max_gb=0.5\n")?.snapshot_max_kb() == 512 * 1024
+        assert refused("snapshot_max_gb=-1\n")
+        assert h.all_tags() == ["linux", "a"]
+        assert parse("[[host]]\nname='g'\ngpus=1\n")?.hosts[0].all_tags().contains("gpu")
+    }
+}
+
+test "colab hosts" {
+    provide { std.sys.Host } {
+        let cfg = parse_at("[[host]]\nname='colab'\ncolab={port=22001}\n", "/cfg/lb/config.toml")?
+        let h = cfg.hosts[0].clone()
+        assert !h.is_local() && h.is_dedicated()
+        assert h.all_tags().contains("colab")
+        assert h.opt_in_tags() == ["colab"]
+        let .Some(d) = h.ssh_dest() else { return }
+        assert d.dest == "root@127.0.0.1"
+        assert d.opts.contains("Port=22001")
+        assert d.opts.contains("UserKnownHostsFile=/cfg/lb/colab/known_hosts")
+        assert d.opts.contains("StrictHostKeyChecking=yes")
+        assert h.shell_cmd().ends_with("exec bash -s")
+        assert !h.is_fallback()
+        let plain = parse("[[host]]\nname='pc'\nssh='my-desktop'\n")?
+        assert !plain.hosts[0].is_dedicated()
+        let f = parse("[[host]]\nname='a'\nfallback=false\n[[host]]\nname='b'\nssh='b'\nfallback=true\n")?
+        assert !f.hosts[0].is_fallback() && f.hosts[1].is_fallback()
+        assert plain.hosts[0].ssh_dest() == .Some(SshDest { opts: [], dest: "my-desktop" })
+        assert refused("[[host]]\nname='c'\nssh='x'\ncolab={port=22001}\n")
+        assert refused("[[host]]\nname='c'\ncolab={port=22}\n")
+        assert refused("[[host]]\nname='c'\nos='windows'\ncolab={port=22001}\n")
+        assert refused("[[host]]\nname='a'\ncolab={port=22001}\n[[host]]\nname='b'\ncolab={port=22001}\n")
+    }
+}
+
+test "a non-loopback address needs a token" {
+    provide { std.sys.Host } {
+        assert refused("listen = \"0.0.0.0:7878\"")
+        assert !refused("listen = \"0.0.0.0:7878\"\ntoken = \"s3cret\"")
+        assert refused("listen = \"nonsense\"")
+    }
+}
+
+test "bad hosts are refused" {
+    provide { std.sys.Host } {
+        for text in [
+            "[[host]]\nname='a'\n[[host]]\nname='a'\n",
+            "[[host]]\nname='a b'\n",
+            "[[host]]\nname='a'\nssh='-oProxy=x'\n",
+            "[[host]]\nname='a'\nslots=2\nreserve_cores=2\n",
+            "[[host]]\nname='a'\nbogus=1\n",
+            "[[host]]\nname='a'\ncolab_dir='x'\n",
+            "[[host]]\nname='a'\ntags=['x;y']\n",
+            "[[host]]\nname='a'\ncache_max_gb=-1\n",
+        ] { assert refused(text) }
+    }
+}
+
+test "tools" {
+    provide { std.sys.Host } {
+        assert parse("[[host]]\nname='a'\n")?.probe_tools() == DEFAULT_TOOLS
+        assert parse("tools = []\n")?.probe_tools().is_empty()
+        assert parse("tools = ['cargo', 'ffmpeg']\n")?.probe_tools() == ["cargo", "ffmpeg"]
+        // A default tool named like a host is left out; an explicit one fails.
+        let clash = parse("[[host]]\nname='docker'\n")?.probe_tools()
+        assert !clash.contains("docker") && clash.contains("cargo")
+        for text in [
+            "tools = ['docker']\n[[host]]\nname='docker'\n",
+            "tools = ['linux']\n",
+            "tools = ['gpu']\n",
+            "tools = ['amd']\n",
+            "tools = ['colab']\n",
+            "tools = ['a;b']\n",
+            "tools = ['']\n",
+        ] { assert refused(text) }
+    }
+}
+
+test "tilde expansion" {
+    provide { std.sys.Host } {
+        assert expand_tilde("~/x") == std.path.join(home_dir(), "x")
+        assert expand_tilde("/abs") == "/abs"
+    }
+}

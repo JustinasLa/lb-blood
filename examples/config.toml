@@ -1,0 +1,72 @@
+# loadbearer config. Default location: ~/.config/loadbearer/config.toml
+#
+# This is a template: three example machines (an always-on Linux server, a
+# Windows desktop and a Windows laptop). Rename the hosts, replace each `ssh`
+# value with your own alias from ~/.ssh/config, and delete what you don't have.
+#
+# The daemon (`lb serve`) runs on an always-on machine and reaches the others
+# over ssh, using the aliases and keys from ~/.ssh/config. Nothing needs to be
+# installed on the other machines: Linux needs bash, Windows needs Git Bash.
+
+listen = "127.0.0.1:7878"      # keep it on loopback; set `token` if you expose it
+# token = "long-random-string" # required when listen is not loopback
+probe_interval_secs = 10
+# probe_timeout_secs = 20
+# offline_after = 3            # failed probes before an online host goes offline
+# max_retries = 2              # reruns after a lost connection or daemon restart
+# reconnect_secs = 600         # how long a dropped job's host may stay away before it runs elsewhere
+# unreachable_grace_secs = 1800  # the same after a daemon restart
+# state_dir = "~/.local/state/loadbearer"   # logs, job history, ssh sockets
+# max_log_mb = 100            # largest log one job may write; keeps its first and last output
+# history_hours = 24           # how long finished jobs, their logs and --out files are kept
+# min_free_disk_mb = 1024      # hosts with less free disk get no new jobs
+# prune_mirrors_days = 14      # delete --repo mirrors no job has used for this long (0: never)
+# snapshot_max_gb = 5          # --here snapshots kept on the daemon and on each host
+# tools = ["cargo", "go", "python3", "node", "docker", "blender"]  # on PATH -> a tag (--requires cargo)
+
+# The machine the daemon runs on: always on. No `ssh` line, so jobs run locally.
+[[host]]
+name = "server"                # any name; it is also a tag (--requires server)
+os = "linux"
+reserve_cores = 1              # cores kept free for other work on this machine
+tags = ["always-on"]
+# fallback = true              # default here (no ssh): jobs go to the other hosts first
+
+# A Windows desktop whose ssh default shell is PowerShell; jobs run in Git Bash.
+[[host]]
+name = "desktop"
+ssh = "my-desktop"             # replace with your ssh alias (Host in ~/.ssh/config)
+os = "windows"                 # shell defaults to C:\PROGRA~1\Git\bin\bash.exe -s
+tags = ["desktop"]
+
+# A Windows laptop whose ssh default shell is cmd. It may be asleep; that's fine.
+[[host]]
+name = "laptop"
+ssh = "my-laptop"              # replace with your ssh alias
+os = "windows"
+tags = ["laptop"]
+# slots = 22                   # defaults to the probed core count
+# cache_max_gb = 20            # cap for the job caches (LB_CACHE) kept on this host
+# gpus = 0                     # NVIDIA GPUs are found with nvidia-smi; 0 keeps jobs off them
+
+# The laptop's Ubuntu under WSL2, as a second host on the same machine: Linux
+# tools (here Rust) on the laptop's cores. See "WSL hosts" in docs/REFERENCE.md.
+# [[host]]
+# name = "laptop-wsl"
+# ssh = "my-laptop"            # the same alias as the Windows host
+# os = "linux"
+# shell = "wsl.exe -d Ubuntu-24.04 -- bash -s"
+# dedicated = true             # only jobs that ask: --requires cargo, wsl or laptop-wsl
+# gpus = 0                     # leave the GPU to the Windows host
+# tags = ["cargo", "wsl"]
+
+# Google Colab runtime (GPU or CPU): `lb colab setup` adds this. It is online
+# only while its notebook cell runs, and takes only jobs with --requires colab.
+# [[host]]
+# name = "colab"
+# colab = { port = 22001 }     # loopback port its reverse tunnel lands on
+# dedicated = true             # the default for colab hosts
+# respect_external_load = true # subtract CPU use that isn't ours
+# low_cpu_priority = true      # jobs run below normal priority (nice 10); false: normal
+# enabled = true
+# warm_sessions = 2           # idle worker shells kept open so jobs start at once (0: none)

@@ -1,0 +1,17 @@
+namespace lb
+
+/// An error with a message for people. Wrap one as it goes up with [[Fail.context]], so it reads
+/// from the outside in: `in /etc/lb.toml: invalid config TOML: line 3 ...`.
+@derive(Eq)
+pub struct Fail { pub msg: str }
+
+impl std.Show for Fail {
+    fn show(f: Fail, mut out: str) { out.push(f.msg) }
+}
+
+pub fn Fail.new(move msg: str) -> Fail { Fail { msg } }
+
+pub fn Fail.context(move f: Fail, what: str) -> Fail { Fail { msg: "$what: ${f.msg}" } }
+
+/// `path: kind`, the way the rest of lb words I/O errors.
+pub fn Fail.io(e: std.sys.IoError) -> Fail { Fail { msg: "$e" } }

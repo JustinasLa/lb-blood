@@ -1,0 +1,54 @@
+namespace lb.api
+
+test "spec json roundtrip and defaults" {
+    let s = std.json.decode<JobSpec>(r#"{"command":"make test"}"#)?
+    assert s.cpus_or_1() == 1
+    assert s.require.is_empty()
+    assert std.json.encode(s) == r#"{"command":"make test"}"#
+    assert (try std.json.decode<JobSpec>(r#"{"command":"x","bogus":1}"#)).is_err()
+    assert s.prio() == Priority.Normal
+    let h = std.json.decode<JobSpec>(r#"{"command":"x","priority":"high"}"#)?
+    assert h.prio() == Priority.High
+    assert Priority.Low < Priority.Normal && Priority.Normal < Priority.High
+}
+
+test "gpus are integers unless shared" {
+    let s = JobSpec { gpus: .Some(Gpus { n: 2.0 }), ..JobSpec.of("x") }
+    let json = std.json.encode(s)
+    assert json.contains("\"gpus\":2") && !json.contains("2.0")
+    assert s.whole_gpus() == 2 && s.gpu_share_milli() is .None
+    s.gpus = .Some(Gpus { n: 0.5 })
+    let json = std.json.encode(s)
+    assert json.contains("\"gpus\":0.5")
+    assert std.json.decode<JobSpec>(json)? == s
+    assert s.whole_gpus() == 0 && s.gpu_share_milli() == .Some(500)
+    s.gpus = .Some(Gpus { n: 0.0004 })
+    assert s.gpu_share_milli() == .Some(1)
+    s.gpus = .None
+    assert s.gpu_share_milli() is .None
+    s.gpu_mem_mb = .Some(1024)
+    assert s.gpu_share_milli() == .Some(0)
+    let old = std.json.decode<JobSpec>(r#"{"command":"x","gpus":1}"#)?
+    assert old.whole_gpus() == 1
+}
+
+test "showing secrets hides values" {
+    let s = std.json.decode<JobSpec>(r#"{"command":"x","secrets":{"TOKEN":"hunter2"}}"#)?
+    let .Some(sec) = s.secrets.clone() else { return }
+    assert sec.vars.get("TOKEN")? == "hunter2"
+    let shown = "$s"
+    assert !shown.contains("hunter2") && shown.contains("TOKEN")
+    s.secrets = .Some(sec.masked())
+    assert std.json.encode(s) == r#"{"command":"x","secrets":{"TOKEN":"***"}}"#
+}
+
+test "states" {
+    assert !JobState.Running.is_done()
+    assert JobState.TimedOut.is_done()
+    assert std.json.encode(JobState.TimedOut) == "\"timed_out\""
+}
+
+test "a job reads and writes the same json as the Rust lb" {
+    let text = r#"{"id":"j1","spec":{"command":"x"},"state":"queued","host":null,"attempts":0,"hosts_tried":[],"exit_code":null,"error":null,"error_kind":null,"submitted_at":5,"started_at":null,"finished_at":null}"#
+    assert std.json.encode(std.json.decode<Job>(text)?) == text
+}

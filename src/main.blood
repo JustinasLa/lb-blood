@@ -1,0 +1,6 @@
+namespace lb
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("lb: the port to Blood is in progress")
+    1
+}

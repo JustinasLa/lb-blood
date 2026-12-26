@@ -1,0 +1,5 @@
+namespace lb.version
+
+/// The git commit lb is built from (`aa957c7`, or `aa957c7-dirty`). Empty in the tree: `build.sh`
+/// fills it in for the copy it compiles.
+pub const BUILD_RAW: str = ""
