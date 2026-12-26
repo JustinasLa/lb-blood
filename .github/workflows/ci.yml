@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: .github/install-blood.sh linux-x86_64 e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94
+      - name: check
+        run: blood check
+      - name: lint
+        run: blood lint
+      - name: test
+        run: blood test src
+      - name: build
+        run: |
+          ./build.sh
+          ./lb --version || true
