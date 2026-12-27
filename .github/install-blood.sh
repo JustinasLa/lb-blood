@@ -9,13 +9,14 @@ case $(uname -sm) in
 MINGW*" x86_64") file=windows-x86_64.zip sum=4ccd1918b849cb54553112a2b00e8241a4e9b2b5f195dd6adef20937a86e1ab2 ;;
 *) echo "no Blood toolchain for $(uname -sm)" >&2; exit 1 ;;
 esac
-dir=$PWD/target/toolchain
+dir=${RUNNER_TEMP:?}/blood
+if command -v cygpath >/dev/null; then dir=$(cygpath "$dir"); fi
 mkdir -p "$dir"
 cd "$dir"
 curl -fsSL --retry 3 -o "$file" "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-$file"
 if command -v sha256sum >/dev/null; then sums=sha256sum; else sums="shasum -a 256"; fi
 echo "$sum  $file" | $sums -c -
 case $file in
-*.zip) unzip -q "$file" && cygpath -w "$dir/bin" >> "$GITHUB_PATH" ;;
+*.zip) 7z x -bso0 "$file" && cygpath -w "$dir/bin" >> "$GITHUB_PATH" ;;
 *) tar -xzf "$file" && echo "$dir" >> "$GITHUB_PATH" ;;
 esac
