@@ -104,7 +104,7 @@ pub fn ensure_master(host: lb.config.HostConfig, mux_dir: str, mux: Mux)
     try {
         let fd = std.sys.Fs.open(err_file, .Truncate)?
         std.sys.Fs.close(move fd)?
-    } catch { e => fail lb.Fail.new(io_text(e)) }
+    } catch { e => fail lb.Fail.new(lb.util.io_text(e)) }
     let args: Vec<str> = ["-f", "-N"]
     add(mut args, common_opts(mux_dir, mux, "yes"))
     add(mut args, to.opts)
@@ -122,7 +122,7 @@ pub fn ensure_master(host: lb.config.HostConfig, mux_dir: str, mux: Mux)
         }
         .Err(e) => {
             if e.kind is .TimedOut { fail lb.Fail.new("ssh ${to.dest} timed out") }
-            fail lb.Fail.new("cannot run ssh: ${io_text(e)}")
+            fail lb.Fail.new("cannot run ssh: ${lb.util.io_text(e)}")
         }
     }
 }
@@ -264,26 +264,6 @@ fn copy_in(mut kid: std.sys.IoChild, fd: std.os.Fd) needs { std.sys.Fs } fails {
 /// The exit code, or `.None` when a signal ended the child.
 pub fn exit_code(e: std.sys.Exit) -> Option<i32> { if e is .Code(c) { .Some(c.to_i32()) } else { .None } }
 
-/// An I/O error the way Rust's lb words it: `Connection refused (os error 111)`.
-pub fn io_text(e: std.sys.IoError) -> str {
-    let code: i32 = match e.kind {
-        .NotFound => std.os.ENOENT
-        .Denied => std.os.EACCES
-        .NotPermitted => std.os.EPERM
-        .Exists => std.os.EEXIST
-        .NotDir => std.os.ENOTDIR
-        .IsDir => std.os.EISDIR
-        .NotEmpty => std.os.ENOTEMPTY
-        .Invalid => std.os.EINVAL
-        .TimedOut => std.os.ETIMEDOUT
-        .BrokenPipe => std.os.EPIPE
-        .WouldBlock => std.os.EAGAIN
-        .UnexpectedEof => return "failed to fill whole buffer"
-        .Other(c) => c
-    }
-    "${(std.os.Errno { code }).message()} (os error $code)"
-}
-
 @derive(Eq, Show)
 pub struct ScriptOutput {
     pub code: Option<i32>
@@ -298,12 +278,12 @@ pub fn run_script(host: lb.config.HostConfig, mux_dir: str, script: str, timeout
     // 0 would mean no limit.
     cmd.timeout_ns = if timeout.ns > 0 { timeout.ns.to_u64() } else { 1 }
     let kid = try { spawn(cmd)? } catch {
-        e => fail lb.Fail.new(io_text(e)).context("cannot start transport for ${host.name}")
+        e => fail lb.Fail.new(lb.util.io_text(e)).context("cannot start transport for ${host.name}")
     }
     let out = try { feed(move kid, script)? } catch {
         e => {
             if e.kind is .TimedOut { fail lb.Fail.new("timed out after ${cmd.timeout_ns / 1_000_000_000}s") }
-            fail lb.Fail.new(io_text(e))
+            fail lb.Fail.new(lb.util.io_text(e))
         }
     }
     ScriptOutput { code: exit_code(out.status), stdout: out.stdout.clone(), stderr: out.stderr.clone() }

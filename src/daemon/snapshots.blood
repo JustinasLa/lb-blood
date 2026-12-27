@@ -76,19 +76,19 @@ fn Daemon.store_locked(d: Daemon, id: str, tmp_pack: str, base: Option<str>, ful
     if base is .Some(b) {
         if !exists(d.ref_path(b)) { fail ApiErr.new(409, "missing_base", "base snapshot $b is not in the daemon store") }
     }
-    let store = d.ensure_store() catch { e => fail ApiErr.io("cannot create snapshot store: ${lb.transport.io_text(e)}") }
+    let store = d.ensure_store() catch { e => fail ApiErr.io("cannot create snapshot store: ${lb.util.io_text(e)}") }
     if !exists(tmp_pack) { fail ApiErr.bad("cannot read pack: No such file or directory (os error 2)") }
     let index = lb.transport.run_on_file(std.sys.Command {
         args: ["-C", store.clone(), "index-pack", "--stdin"], stdout: .Null, ..std.sys.command("git")
     }, tmp_pack) catch {
-        e => fail ApiErr.bad("cannot run git index-pack: ${lb.transport.io_text(e)}")
+        e => fail ApiErr.bad("cannot run git index-pack: ${lb.util.io_text(e)}")
     }
     if !(index.status is .Code(0)) { fail ApiErr.bad("bad snapshot pack: ${index.stderr.trim()}") }
     if !git_quiet(["-C", store.clone(), "cat-file", "-e", "$id^{commit}"]) {
         fail ApiErr.bad("snapshot pack does not contain commit $id")
     }
     std.sys.Fs.write_atomic(d.ref_path(id), "$id\n") catch {
-        e => fail ApiErr.io("cannot store snapshot ref: ${lb.transport.io_text(e)}")
+        e => fail ApiErr.io("cannot store snapshot ref: ${lb.util.io_text(e)}")
     }
     if base is .None {
         // Keep standalone packs for zero-fork streaming to fresh hosts.
@@ -316,7 +316,7 @@ fn OutRecv.begin(mut o: OutRecv, path: str, gzip: bool) needs { std.sys.Fs } {
     o.error = .None
     match try std.sys.Fs.open("$path.part", .Truncate) {
         .Ok(fd) => put_fd(mut o.fd, .Some(move fd))
-        .Err(e) => o.error = .Some("cannot store files: ${lb.transport.io_text(e)}")
+        .Err(e) => o.error = .Some("cannot store files: ${lb.util.io_text(e)}")
     }
 }
 
@@ -349,7 +349,7 @@ fn OutRecv.store(mut o: OutRecv, bytes: [u8]) needs { std.sys.Fs } fails { lb.Fa
     o.bytes = o.bytes.saturating_add(bytes.len())
     if o.bytes > lb.outfiles.MAX_OUT { fail lb.Fail.new("over the limit of ${lb.outfiles.MAX_OUT} bytes; nothing kept") }
     if o.fd is .Some(fd) {
-        std.sys.Fs.write_all(fd, bytes) catch { e => fail lb.Fail.new("cannot store files: ${lb.transport.io_text(e)}") }
+        std.sys.Fs.write_all(fd, bytes) catch { e => fail lb.Fail.new("cannot store files: ${lb.util.io_text(e)}") }
     }
 }
 
@@ -361,7 +361,7 @@ fn OutRecv.finish(mut o: OutRecv, tar_rc: i32) -> u64 needs { std.sys.Fs } fails
     if done is .Ok(_) {
         match try std.sys.Fs.rename("${o.path}.part", o.path) {
             .Ok(_) => return o.bytes
-            .Err(e) => done = .Err(lb.Fail.new("cannot store files: ${lb.transport.io_text(e)}"))
+            .Err(e) => done = .Err(lb.Fail.new("cannot store files: ${lb.util.io_text(e)}"))
         }
     }
     remove("${o.path}.part")

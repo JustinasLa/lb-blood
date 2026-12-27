@@ -1,5 +1,9 @@
 namespace lb.config
 
+pub fn parse(text: str) -> Config needs { std.sys.Env, std.sys.Fs } fails { lb.Fail } {
+    parse_at(text, default_config_path())?
+}
+
 fn refused(text: str) -> bool needs { std.sys.Env, std.sys.Fs } { (try parse(text)).is_err() }
 
 test "the example config parses" {

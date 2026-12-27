@@ -31,4 +31,8 @@ jobs:
       - name: build
         run: |
           ./build.sh
-          ./lb --version || true
+          ./lb --version
+      - name: end to end
+        run: |
+          python3 tests/init.py ./lb
+          python3 tests/restart.py ./lb

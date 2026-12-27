@@ -172,7 +172,7 @@ fn Daemon.persist_now(d: Daemon) needs { State } {
     let .Some(save) = d.inner.with({ mut inner => inner.take_save(now, keep_ms, keeps) }) else { return }
     // Before jobs.json: a job saved there has its values kept.
     if save.secrets is .Some(secrets) { if d.secret_store is .Ok(store) {
-        if (try store.save(secrets)) is .Err(e) { warn("cannot keep --secret values for a restart: ${lb.transport.io_text(e)}") }
+        if (try store.save(secrets)) is .Err(e) { warn("cannot keep --secret values for a restart: ${lb.util.io_text(e)}") }
     } }
     for id in save.dropped {
         remove(d.log_path(id))
@@ -203,7 +203,7 @@ fn Daemon.save_history(d: Daemon, jobs: Vec<lb.api.Job>, whole: bool) -> bool ne
     }
     let res = if whole { try replace_private(path, text) } else { try append_private(path, text) }
     if res is .Err(e) {
-        warn("cannot save finished jobs in $path: ${lb.transport.io_text(e)}")
+        warn("cannot save finished jobs in $path: ${lb.util.io_text(e)}")
         return false
     }
     true
@@ -278,7 +278,7 @@ fn save_cleanups(state_dir: str, inner: Inner) needs { State } {
     let pairs: Vec<Vec<str>> = []
     for left in inner.cleanups.to_vec_cloned() { pairs.push([inner.hosts[left.hi].cfg.name.clone(), left.id.clone()]) }
     if (try replace_private("$state_dir/left_behind.json", std.json.encode(pairs))) is .Err(e) {
-        warn("cannot save left_behind.json: ${lb.transport.io_text(e)}")
+        warn("cannot save left_behind.json: ${lb.util.io_text(e)}")
     }
 }
 
@@ -294,7 +294,7 @@ fn save_drained(state_dir: str, drained: std.BTreeSet<str>) needs { std.sys.Fs }
 fn keep_unreadable(state_dir: str, name: str, bytes: [u8]) needs { State } {
     let keep = "$state_dir/$name.unreadable-${lb.api.now_ms()}"
     if (try write_private(keep, bytes)) is .Err(e) {
-        warn("cannot keep a copy of $name at $keep: ${lb.transport.io_text(e)}")
+        warn("cannot keep a copy of $name at $keep: ${lb.util.io_text(e)}")
     } else {
         warn("kept the original $name as $keep")
     }
@@ -538,7 +538,7 @@ fn load(cfg: lb.config.Config, store: Result<lb.secretstore.SecretStore, lb.secr
     let state_dir = cfg.state_path()
     for n in ["logs", "mux", "snapshots", "out"] {
         let dir = "$state_dir/$n"
-        std.sys.Fs.make_dir_all(dir) catch { e => fail lb.Fail.new(lb.transport.io_text(e)).context("cannot create $dir") }
+        std.sys.Fs.make_dir_all(dir) catch { e => fail lb.Fail.new(lb.util.io_text(e)).context("cannot create $dir") }
     }
     make_state_private(state_dir)
     // Tails of jobs a previous daemon was running: those jobs are over.

@@ -1,0 +1,520 @@
+/// Shell completion scripts, made from the command table: what clap_complete 4.6 writes for the
+/// same commands, to the byte.
+namespace lb.complete
+
+/// Between the words of a command in the names of shell functions.
+const SEP: str = "__subcmd__"
+
+/// The script for `shell`, one of the choices of `lb completions`.
+pub fn script(shell: str) -> str {
+    let c = expand(lb.args.table())
+    match shell {
+        "bash" => bash(c)
+        "elvish" => elvish(c)
+        "fish" => fish(c)
+        "powershell" => powershell(c)
+        _ => zsh(c)
+    }
+}
+
+/// Give each `help` command the subcommands it can explain.
+fn expand(move c: lb.clap.Cmd) -> lb.clap.Cmd {
+    if c.subs.is_empty() { return c }
+    let subs: Vec<lb.clap.Cmd> = []
+    let named: Vec<lb.clap.Cmd> = []
+    let bin = "${c.bin} help"
+    for s in c.subs {
+        if s.bare { continue }
+        named.push(bare_copy(s, bin))
+        subs.push(expand(s.clone()))
+    }
+    named.push(lb.clap.Cmd { name: "help", bin: "$bin help", about: lb.clap.HELP_ABOUT.clone() })
+    subs.push(lb.clap.Cmd { name: "help", bin, about: lb.clap.HELP_ABOUT.clone(), subs: named })
+    c.subs = subs
+    c
+}
+
+/// Only the name and description of a command and those below it.
+fn bare_copy(c: lb.clap.Cmd, parent: str) -> lb.clap.Cmd {
+    let bin = "$parent ${c.name}"
+    let subs = [bare_copy(s, bin) for s in c.subs if !s.bare]
+    lb.clap.Cmd { name: c.name.clone(), bin, about: c.about.clone(), hide: c.hide, subs }
+}
+
+/// The names a command goes by.
+fn names(c: lb.clap.Cmd) -> Vec<str> {
+    if c.alias.is_empty() { [c.name.clone()] } else { [c.name.clone(), c.alias.clone()] }
+}
+
+fn opts(c: lb.clap.Cmd) -> Vec<lb.clap.Arg> { [a.clone() for a in c.args if a.takes_value() && !a.positional()] }
+fn flags(c: lb.clap.Cmd) -> Vec<lb.clap.Arg> { [a.clone() for a in c.args if !a.takes_value()] }
+
+/// The full names of the commands below `c`, sorted.
+fn bins(c: lb.clap.Cmd) -> Vec<str> {
+    let out: Vec<str> = []
+    add_bins(c, mut out)
+    out.sort()
+    out
+}
+
+fn add_bins(c: lb.clap.Cmd, mut out: Vec<str>) {
+    for s in c.subs {
+        out.push(s.bin.clone())
+        add_bins(s, mut out)
+    }
+}
+
+/// The command below `c` with this full name.
+fn by_bin(c: lb.clap.Cmd, bin: str) -> Option<lb.clap.Cmd> {
+    if c.bin == bin { return .Some(c.clone()) }
+    for s in c.subs { if by_bin(s, bin) is .Some(found) { return .Some(found.clone()) } }
+    .None
+}
+
+/// `text` with each `@NAME@` of `with` filled in.
+fn fill(text: str, with: Vec<(str, str)>) -> str {
+    let out = ""
+    let from = 0
+    while from < text.len() {
+        let at = text.len()
+        let hit = 0
+        for i in 0..with.len() {
+            let p = text.find_from(with[i].0, from) ?? text.len()
+            if p < at {
+                at = p
+                hit = i
+            }
+        }
+        out.push(text[from..at])
+        if at == text.len() { break }
+        out.push(with[hit].1)
+        from = at + with[hit].0.len()
+    }
+    out
+}
+
+// ---- bash ----
+
+fn bash(c: lb.clap.Cmd) -> str {
+    let cases: Vec<(str, str, str)> = []
+    bash_cases(c, c.name, mut cases)
+    cases.sort_by(|a: (str, str, str), b: (str, str, str)| -> Ordering { a.0.cmp(b.0).then(a.1.cmp(b.1)).then(a.2.cmp(b.2)) })
+    let subcmds = ""
+    for x in cases { subcmds.push("\n            ${x.0},${x.1})\n                cmd=\"${x.2}\"\n                ;;") }
+    let details = ""
+    let below = [b.replace(" ", SEP) for b in bins(c)]
+    below.sort()
+    for b in below {
+        let .Some(s) = by_bin(c, b.replace(SEP, " ")) else { continue }
+        details.push(fill(r#"
+        @SUB@)
+            opts="@OPTS@"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq @LEVEL@ ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in@DETAILS@
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;"#, [
+            ("@SUB@", b.replace("-", SEP)), ("@OPTS@", bash_words(s)), ("@LEVEL@", "${b.count(SEP) + 1}"),
+            ("@DETAILS@", bash_details(s)),
+        ]))
+    }
+    fill(r#"_@NAME@() {
+    local i cur prev opts cmd
+    COMPREPLY=()
+    if [[ "${BASH_VERSINFO[0]}" -ge 4 ]]; then
+        cur="$2"
+    else
+        cur="${COMP_WORDS[COMP_CWORD]}"
+    fi
+    prev="$3"
+    cmd=""
+    opts=""
+
+    for i in "${COMP_WORDS[@]:0:COMP_CWORD}"
+    do
+        case "${cmd},${i}" in
+            ",$1")
+                cmd="@NAME@"
+                ;;@SUBCMDS@
+            *)
+                ;;
+        esac
+    done
+
+    case "${cmd}" in
+        @NAME@)
+            opts="@OPTS@"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 1 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in@ROOT@
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;@DETAILS@
+    esac
+}
+
+if [[ "${BASH_VERSINFO[0]}" -eq 4 && "${BASH_VERSINFO[1]}" -ge 4 || "${BASH_VERSINFO[0]}" -gt 4 ]]; then
+    complete -F _@NAME@ -o nosort -o bashdefault -o default @NAME@
+else
+    complete -F _@NAME@ -o bashdefault -o default @NAME@
+fi
+"#, [
+        ("@NAME@", c.name.clone()), ("@SUBCMDS@", subcmds), ("@OPTS@", bash_words(c)), ("@ROOT@", bash_details(c)),
+        ("@DETAILS@", details),
+    ])
+}
+
+/// (function of the parent, word, function of the command) for each command.
+fn bash_cases(c: lb.clap.Cmd, parent: str, mut out: Vec<(str, str, str)>) {
+    for s in c.subs {
+        let name = "$parent$SEP${s.name.replace("-", SEP)}"
+        for n in names(s) { out.push((parent.clone(), n.clone(), name.clone())) }
+        bash_cases(s, name, mut out)
+    }
+}
+
+/// Every option and subcommand of a command.
+fn bash_words(c: lb.clap.Cmd) -> str {
+    let out: Vec<str> = []
+    for a in c.args { if !a.short.is_empty() { out.push("-${a.short}") } }
+    for a in c.args { if !a.long.is_empty() { out.push("--${a.long}") } }
+    if c.pos() is .Some(p) { out.append_cloned(c.args[p].choices) }
+    out.append_move(lb.clap.names(c))
+    std.text.join(out, " ")
+}
+
+/// How to complete the value of each option.
+fn bash_details(c: lb.clap.Cmd) -> str {
+    let out = ""
+    for a in opts(c) {
+        let vals = if a.choices.is_empty() {
+            r#"$(compgen -f "${cur}")"#
+        } else {
+            fill(r#"$(compgen -W "@VALS@" -- "${cur}")"#, [("@VALS@", std.text.join(a.choices, " "))])
+        }
+        let words: Vec<str> = []
+        if !a.long.is_empty() { words.push("--${a.long}") }
+        if !a.short.is_empty() { words.push("-${a.short}") }
+        for w in words {
+            out.push("\n                $w)\n                    COMPREPLY=($vals)\n                    return 0\n                    ;;")
+        }
+    }
+    out
+}
+
+// ---- zsh ----
+
+fn zsh(c: lb.clap.Cmd) -> str {
+    let details: Vec<str> = [zsh_describe(c)]
+    for b in bins(c) { if by_bin(c, b) is .Some(s) { details.push(zsh_describe(s)) } }
+    fill(r#"#compdef @NAME@
+
+autoload -U is-at-least
+
+_@NAME@() {
+    typeset -A opt_args
+    typeset -a _arguments_options
+    local ret=1
+
+    if is-at-least 5.2; then
+        _arguments_options=(-s -S -C)
+    else
+        _arguments_options=(-s -C)
+    fi
+
+    local context curcontext="$curcontext" state line
+    @ARGS@@SUBS@
+}
+
+@DETAILS@
+
+if [ "$funcstack[1]" = "_@NAME@" ]; then
+    _@NAME@ "$@"
+else
+    compdef _@NAME@ @NAME@
+fi
+"#, [
+        ("@NAME@", c.name.clone()), ("@ARGS@", zsh_args(c)), ("@SUBS@", zsh_subs(c)),
+        ("@DETAILS@", std.text.join(details, "\n")),
+    ])
+}
+
+fn zsh_help(s: str) -> str {
+    s.replace("\\", "\\\\").replace("'", r"'\''").replace("[", r"\[").replace("]", r"\]").replace(":", r"\:")
+        .replace("$$", r"\$").replace("`", r"\`")
+}
+
+/// The function that lists a command's subcommands.
+fn zsh_describe(c: lb.clap.Cmd) -> str {
+    let rows = ""
+    for s in c.subs { for n in names(s) { rows.push("\n'$n:${zsh_help(s.about)}' \\") } }
+    if !rows.is_empty() { rows.push("\n    ") }
+    fill(r#"(( $+functions[_@FN@_commands] )) ||
+_@FN@_commands() {
+    local commands; commands=(@ROWS@)
+    _describe -t commands '@BIN@ commands' commands "$@"
+}"#, [("@FN@", c.bin.replace(" ", SEP)), ("@ROWS@", rows), ("@BIN@", c.bin.clone())])
+}
+
+/// The `case` over the subcommands of `c`.
+fn zsh_subs(c: lb.clap.Cmd) -> str {
+    if c.subs.is_empty() { return "" }
+    let cases: Vec<str> = []
+    for s in c.subs {
+        let below = if s.subs.is_empty() { "" } else { "\n${zsh_subs(s)}" }
+        for n in names(s) { cases.push("($n)\n${zsh_args(s)}$below\n;;") }
+    }
+    fill(r#"
+    case $state in
+    (@NAME@)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:@BIN@-command-$line[1]:"
+        case $line[1] in
+            @CASES@
+        esac
+    ;;
+esac"#, [("@NAME@", c.name.clone()), ("@BIN@", c.bin.replace(" ", "-")), ("@CASES@", std.text.join(cases, "\n"))])
+}
+
+/// The options `a` can't be used with, as `(--x --y)`.
+fn zsh_conflicts(c: lb.clap.Cmd, a: lb.clap.Arg) -> str {
+    let out: Vec<str> = []
+    for id in a.conflicts {
+        let .Some(i) = c.arg(id) else { continue }
+        if !c.args[i].short.is_empty() { out.push("-${c.args[i].short}") }
+        if !c.args[i].long.is_empty() { out.push("--${c.args[i].long}") }
+    }
+    if out.is_empty() { "" } else { "(${std.text.join(out, " ")})" }
+}
+
+/// What completes the value of `a`.
+fn zsh_value(a: lb.clap.Arg) -> str {
+    if !a.choices.is_empty() { return "(${std.text.join(a.choices, " ")})" }
+    if a.kind is .Path { "_files" } else { "_default" }
+}
+
+fn zsh_args(c: lb.clap.Cmd) -> str {
+    let out: Vec<str> = [r#"_arguments "${_arguments_options[@]}" : \"#]
+    for a in opts(c) {
+        let start = "${zsh_conflicts(c, a)}${if a.multi { "*" } else { "" }}"
+        let end = "[${zsh_help(a.help)}]:${a.val}:${zsh_value(a)}"
+        if !a.short.is_empty() { out.push("'$start-${a.short}+$end' \\") }
+        if !a.long.is_empty() { out.push("'$start--${a.long}=$end' \\") }
+    }
+    for a in flags(c) {
+        let start = zsh_conflicts(c, a)
+        if !a.short.is_empty() { out.push("'$start-${a.short}[${zsh_help(a.help)}]' \\") }
+        if !a.long.is_empty() { out.push("'$start--${a.long}[${zsh_help(a.help)}]' \\") }
+    }
+    if c.pos() is .Some(p) {
+        let a = c.args[p].clone()
+        let count = if a.multi { "*:" } else if a.must { "" } else { ":" }
+        let help = if a.help.is_empty() { "" } else { " -- ${a.help}" }
+        let shown = help.replace("[", r"\[").replace("]", r"\]").replace("'", r"'\''").replace(":", r"\:")
+        out.push("'$count:${a.id}$shown:${zsh_value(a)}' \\")
+    }
+    if !c.subs.is_empty() {
+        out.push("\":: :_${c.bin.replace(" ", SEP)}_commands\" \\")
+        out.push("\"*::: :->${c.name}\" \\")
+    }
+    out.push("&& ret=0")
+    std.text.join(out, "\n")
+}
+
+// ---- fish ----
+
+fn fish(c: lb.clap.Cmd) -> str {
+    let specs = ""
+    for a in c.args {
+        let slash = if a.short.is_empty() { "" } else { "/" }
+        specs.push(" ${a.short}$slash${a.long}${if a.takes_value() { "=" } else { "" }}")
+    }
+    let out = fill(r#"# Print an optspec for argparse to handle cmd's options that are independent of any subcommand.
+function __fish_@NAME@_global_optspecs
+    string join \n@SPECS@
+end
+
+function __fish_@NAME@_needs_command
+    # Figure out if the current invocation already has a command.
+    set -l cmd (commandline -opc)
+    set -e cmd[1]
+    argparse -s (__fish_@NAME@_global_optspecs) -- $cmd 2>/dev/null
+    or return
+    if set -q argv[1]
+        # Also print the command, so this can be used to figure out what it is.
+        echo $argv[1]
+        return 1
+    end
+    return 0
+end
+
+function __fish_@NAME@_using_subcommand
+    set -l cmd (__fish_@NAME@_needs_command)
+    test -z "$cmd"
+    and return 1
+    contains -- $cmd[1] $argv
+end
+
+"#, [("@NAME@", c.name.clone()), ("@SPECS@", specs)])
+    fish_lines(c, c.name, [], mut out)
+    out
+}
+
+fn fish_help(s: str) -> str { s.replace("\\", "\\\\").replace("'", "\\'") }
+
+/// The lines for `c`, whose place below the root command is `path`.
+fn fish_lines(c: lb.clap.Cmd, root: str, path: Vec<str>, mut out: str) {
+    let start = "complete -c $root"
+    if path.len() == 0 {
+        start.push(" -n \"__fish_${root}_needs_command\"")
+    } else if path.len() == 1 {
+        let when = "__fish_${root}_using_subcommand ${path[0]}"
+        if !c.subs.is_empty() { when.push("; and not __fish_seen_subcommand_from") }
+        for n in lb.clap.names(c) { when.push(" $n") }
+        start.push(" -n \"$when\"")
+    } else if path.len() == 2 {
+        start.push(" -n \"__fish_${root}_using_subcommand ${path[0]}; and __fish_seen_subcommand_from ${path[1]}\"")
+    } else {
+        return
+    }
+    let args = opts(c)
+    args.append_move(flags(c))
+    for a in args {
+        out.push(start)
+        if !a.short.is_empty() { out.push(" -s ${a.short}") }
+        if !a.long.is_empty() { out.push(" -l ${a.long}") }
+        out.push(" -d '${fish_help(a.help)}'")
+        if !a.choices.is_empty() {
+            let vals = ["$v\\t''" for v in a.choices]
+            out.push(" -r -f -a \"${std.text.join(vals, "\n")}\"")
+        } else if a.takes_value() {
+            out.push(if a.kind is .Path { " -r -F" } else { " -r" })
+        }
+        out.push("\n")
+    }
+    if c.pos() is .None { start.push(" -f") }
+    for s in c.subs { for n in names(s) { out.push("$start -a \"$n\" -d '${fish_help(s.about)}'\n") } }
+    for s in c.subs {
+        for n in names(s) {
+            let below = path.clone()
+            below.push(n.clone())
+            fish_lines(s, root, below, mut out)
+        }
+    }
+}
+
+// ---- elvish and PowerShell ----
+
+fn quoted(s: str) -> str { s.replace("'", "''") }
+
+fn elvish(c: lb.clap.Cmd) -> str {
+    let cases = ""
+    elvish_cases(c, [c.name.clone()], mut cases)
+    fill(r#"
+use builtin;
+use str;
+
+set edit:completion:arg-completer[@NAME@] = {|@words|
+    fn spaces {|n|
+        builtin:repeat $n ' ' | str:join ''
+    }
+    fn cand {|text desc|
+        edit:complex-candidate $text &display=$text' '(spaces (- 14 (wcswidth $text)))$desc
+    }
+    var command = '@NAME@'
+    for word $words[1..-1] {
+        if (str:has-prefix $word '-') {
+            break
+        }
+        set command = $command';'$word
+    }
+    var completions = [@CASES@
+    ]
+    $completions[$command]
+}
+"#, [("@NAME@", c.name.clone()), ("@CASES@", cases)])
+}
+
+/// The names of `c`'s subcommand `s` below each of `parents`.
+fn paths(s: lb.clap.Cmd, parent: str) -> Vec<str> { ["$parent;$n" for n in names(s)] }
+
+fn elvish_cases(c: lb.clap.Cmd, me: Vec<str>, mut out: str) {
+    let rows = ""
+    let args = opts(c)
+    args.append_move(flags(c))
+    for a in args {
+        if !a.short.is_empty() { rows.push("\n            cand -${a.short} '${quoted(a.help)}'") }
+        if !a.long.is_empty() { rows.push("\n            cand --${a.long} '${quoted(a.help)}'") }
+    }
+    for s in c.subs { for n in names(s) { rows.push("\n            cand $n '${quoted(s.about)}'") } }
+    for m in me { out.push("\n        &'$m'= {$rows\n        }") }
+    for s in c.subs { for m in me { elvish_cases(s, paths(s, m), mut out) } }
+}
+
+fn powershell(c: lb.clap.Cmd) -> str {
+    let cases = ""
+    powershell_cases(c, [c.name.clone()], mut cases)
+    fill(r#"
+using namespace System.Management.Automation
+using namespace System.Management.Automation.Language
+
+Register-ArgumentCompleter -Native -CommandName '@NAME@' -ScriptBlock {
+    param($wordToComplete, $commandAst, $cursorPosition)
+
+    $commandElements = $commandAst.CommandElements
+    $command = @(
+        '@NAME@'
+        for ($i = 1; $i -lt $commandElements.Count; $i++) {
+            $element = $commandElements[$i]
+            if ($element -isnot [StringConstantExpressionAst] -or
+                $element.StringConstantType -ne [StringConstantType]::BareWord -or
+                $element.Value.StartsWith('-') -or
+                $element.Value -eq $wordToComplete) {
+                break
+        }
+        $element.Value
+    }) -join ';'
+
+    $completions = @(switch ($command) {@CASES@
+    })
+
+    $completions.Where{ $_.CompletionText -like "$wordToComplete*" } |
+        Sort-Object -Property ListItemText
+}
+"#, [("@NAME@", c.name.clone()), ("@CASES@", cases)])
+}
+
+fn powershell_row(word: str, list: str, kind: str, help: str) -> str {
+    "\n            [CompletionResult]::new('$word', '$list', [CompletionResultType]::$kind, '${quoted(help)}')"
+}
+
+fn powershell_cases(c: lb.clap.Cmd, me: Vec<str>, mut out: str) {
+    let rows = ""
+    let args = opts(c)
+    args.append_move(flags(c))
+    for a in args {
+        if !a.short.is_empty() {
+            // PowerShell ignores case, so the list text tells -v from -V.
+            let gap = if a.short.ascii_lower_str() == a.short { "" } else { " " }
+            rows.push(powershell_row("-${a.short}", "-${a.short}$gap", "ParameterName", a.help))
+        }
+        if !a.long.is_empty() { rows.push(powershell_row("--${a.long}", "--${a.long}", "ParameterName", a.help)) }
+    }
+    for s in c.subs { for n in names(s) { rows.push(powershell_row(n, n, "ParameterValue", s.about)) } }
+    for m in me { out.push("\n        '$m' {$rows\n            break\n        }") }
+    for s in c.subs { for m in me { powershell_cases(s, paths(s, m), mut out) } }
+}

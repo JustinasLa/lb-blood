@@ -1,0 +1,53 @@
+namespace lb.colab
+
+test "tunnel key is restricted to its ports and the guard" {
+    let l = tunnel_key_line("ssh-ed25519 AAAAkey old-comment", [22001, 22002], "/c/tunnel-guard")
+    assert l == r#"restrict,port-forwarding,permitopen="127.0.0.1:1",permitlisten="127.0.0.1:22001",permitlisten="127.0.0.1:22002",command="/c/tunnel-guard" ssh-ed25519 AAAAkey loadbearer-colab-tunnel"#
+}
+
+test "authorized_keys merge keeps other keys" {
+    let before = "ssh-ed25519 AAAA me@pc\nrestrict ssh-ed25519 OLD loadbearer-colab-tunnel\n"
+    let after = merge_authorized_keys(before, "restrict ssh-ed25519 NEW loadbearer-colab-tunnel")
+    assert after == "ssh-ed25519 AAAA me@pc\nrestrict ssh-ed25519 NEW loadbearer-colab-tunnel\n"
+    assert merge_authorized_keys("", "x") == "x\n"
+}
+
+fn run_guard(sent: str) -> std.sys.Exit needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let c = lb.util.cmd("sh", ["-c", guard_script([22001])])
+    c.env = .Some(["PATH=${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}", "SSH_ORIGINAL_COMMAND=$sent"])
+    std.sys.Process.run_status(c)?.status
+}
+
+test "guard only evicts known ports" {
+    provide { std.sys.Host } {
+        assert run_guard("evict 22001")? == std.sys.Exit.Code { code: 0 }
+        for bad in ["evict 22", "evict *", "bash -i", ""] { assert run_guard(bad)? == std.sys.Exit.Code { code: 1 } }
+    }
+}
+
+test "connect parsing" {
+    assert parse_connect("1.2.3.4")? == ("1.2.3.4", 22)
+    assert parse_connect("box.example:2222")? == ("box.example", 2222)
+    assert parse_connect("[2001:db8::1]:22")? == ("2001:db8::1", 22)
+    assert (try parse_connect("a b")).is_err()
+    for (s, why) in [
+        ("h:", "cannot parse integer from empty string")
+        ("h:2x", "invalid digit found in string")
+        ("h:70000x", "number too large to fit in target type")
+    ] {
+        let got = try { "${parse_connect(s)?.1}" } catch { e => "$e" }
+        assert got == "bad port in --connect: $why"
+    }
+    assert (try parse_connect("-oProxyCommand=x")).is_err()
+}
+
+test "notebook has the cell with the host name" {
+    let nb = std.json.Value.parse(notebook_json("colab2"))?
+    let source = nb.get("cells")?.at(1)?.get("source")?
+    let code: str = ""
+    for i in 0..source.len() { code.push(source.at(i)?.as_str() ?? "") }
+    assert code.starts_with("#@title loadbearer")
+    assert code.contains("HOST = \"colab2\"  #@param")
+    assert std.text.trim_end(code).ends_with("lb_colab()")
+    assert !code.contains("BEGIN OPENSSH PRIVATE KEY")
+}

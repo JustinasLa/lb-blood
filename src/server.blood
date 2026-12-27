@@ -406,7 +406,7 @@ fn read_json<T: std.Json>(req: Req, fd: std.os.Fd, mut rx: std.bytes.Bytes, mut 
     let data = std.bytes.Bytes.new()
     let too_large = body.left > MAX_BODY
     while !too_large {
-        let more = body.read(fd, mut rx, mut data) catch { e => fail Unread { resp: text(400, "Failed to buffer the request body: ${lb.transport.io_text(e)}") } }
+        let more = body.read(fd, mut rx, mut data) catch { e => fail Unread { resp: text(400, "Failed to buffer the request body: ${lb.util.io_text(e)}") } }
         if !more { break }
         too_large = data.len() > MAX_BODY
     }
@@ -553,7 +553,7 @@ fn watch(d: lb.daemon.Daemon, req: Req, fd: std.os.Fd, mut rx: std.bytes.Bytes, 
 fn get_out(d: lb.daemon.Daemon, id: str) -> Resp needs { Serve } fails { lb.daemon.ApiErr } {
     let path = d.out_file(id)?
     if (try std.sys.Fs.stat(path)) is .Err(e) {
-        fail lb.daemon.ApiErr { status: 500, code: "io", msg: "cannot read --out files: ${lb.transport.io_text(e)}" }
+        fail lb.daemon.ApiErr { status: 500, code: "io", msg: "cannot read --out files: ${lb.util.io_text(e)}" }
     }
     Resp { status: 200, file: .Some(path) }.with("content-type", "application/x-tar")
 }
@@ -594,7 +594,7 @@ fn receive_pack(tmp: str, fd: std.os.Fd, mut rx: std.bytes.Bytes, mut body: Body
     loop {
         piece.clear()
         let more = body.read(fd, mut rx, mut piece) catch {
-            e => fail lb.daemon.ApiErr { status: 400, code: "bad_request", msg: "upload failed: ${lb.transport.io_text(e)}" }
+            e => fail lb.daemon.ApiErr { status: 400, code: "bad_request", msg: "upload failed: ${lb.util.io_text(e)}" }
         }
         if !more { break }
         n += piece.len()
@@ -611,7 +611,7 @@ fn receive_pack(tmp: str, fd: std.os.Fd, mut rx: std.bytes.Bytes, mut body: Body
 }
 
 fn cannot_store(e: std.sys.IoError) -> lb.daemon.ApiErr {
-    lb.daemon.ApiErr { status: 500, code: "io", msg: "cannot store snapshot: ${lb.transport.io_text(e)}" }
+    lb.daemon.ApiErr { status: 500, code: "io", msg: "cannot store snapshot: ${lb.util.io_text(e)}" }
 }
 
 // ---------- lb serve ----------
@@ -628,12 +628,12 @@ pub fn serve(cfg: lb.config.Config) needs { Serve, std.sys.Env, std.sys.Signals,
     if cfg.hosts.is_empty() { fail lb.Fail.new("the config has no [[host]] entries") }
     let addr = cfg.listen_addr()?
     // Threads take over which signals are held back, so this comes before the first one.
-    let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail lb.Fail.new(lb.transport.io_text(e)) }
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail lb.Fail.new(lb.util.io_text(e)) }
     defer std.sys.Signals.close(move signals) ?? ()
     let d = lb.daemon.Daemon.new(cfg, lb.secretstore.SecretStore.from_systemd())?
     defer lb.daemon.Daemon.release(move d)
     let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1024 }) catch {
-        e => fail lb.Fail.new(lb.transport.io_text(e)).context("cannot listen on ${cfg.listen} (is another `lb serve` running?)")
+        e => fail lb.Fail.new(lb.util.io_text(e)).context("cannot listen on ${cfg.listen} (is another `lb serve` running?)")
     }
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener) ?? addr.port()

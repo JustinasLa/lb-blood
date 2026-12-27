@@ -76,13 +76,10 @@ pub fn Session.close_stdin(mut s: Session) needs { std.sys.Process } { s.child.c
 /// Read once from the worker, waiting up to `ns`, and queue what it sent.
 fn Session.pump(mut s: Session, ns: u64) {
     let chunk = std.bytes.Bytes.new()
-    let n: u64 = try { s.child.read_stdout_within(mut chunk, ns)? } catch {
-        std.sys.IoError { kind: .TimedOut, .. } => return
-        // A read error ends the stream like a clean close does.
-        std.sys.IoError { .. } => 0
-    }
+    let got = lb.transport.read(mut s.child, mut chunk, ns)
+    if got is .Idle { return }
     s.pending.push_bytes(chunk.view_of())
-    s.eof = n == 0
+    s.eof = got is .Eof
     split_events(mut s.pending, s.eof, mut s.events, s.prefix)
     if s.eof { s.events.push_back(.Eof) }
 }

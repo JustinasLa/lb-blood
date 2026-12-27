@@ -1,0 +1,11 @@
+namespace lb.assets
+
+test "constants match their files" {
+    provide { std.sys.Host } {
+        // Differs? Run gen_assets.py.
+        assert std.sys.Fs.read_text("agent/skills/loadbearer/SKILL.md")? == SKILL_MD
+        assert std.sys.Fs.read_text("agent/instructions-block.md")? == INSTRUCTIONS_BLOCK
+        assert std.sys.Fs.read_text("deploy/loadbearer.service")? == UNIT_TEMPLATE
+        assert std.sys.Fs.read_text("src/colab_runtime.py")? == COLAB_RUNTIME_PY
+    }
+}

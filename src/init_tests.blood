@@ -1,0 +1,98 @@
+namespace lb.init
+
+fn host(name: str, ssh: Option<str>, os: lb.config.Os, os_source: OsSource) -> NewHost {
+    NewHost { name: name.clone(), ssh: ssh.clone(), os, os_source }
+}
+
+test "host args" {
+    assert parse_host_arg("pc=my-desktop:windows")? == HostArg { name: "pc", alias: "my-desktop", os: .Some(lb.config.Os.Windows) }
+    assert parse_host_arg("box")? == HostArg { name: "box", alias: "box", os: .None }
+    let h = parse_host_arg("me@build.example.com:linux")?
+    assert h.name == "me-build.example.com"
+    assert h.alias == "me@build.example.com"
+    assert h.os == .Some(lb.config.Os.Linux)
+    // An unknown suffix stays part of the alias.
+    assert parse_host_arg("a:22")?.alias == "a:22"
+    for bad in ["", "x=", "x=-oProxy", "a b", "bad name=x", "=x"] { assert (try parse_host_arg(bad)).is_err() }
+}
+
+test "names from aliases" {
+    assert name_from("pc") == "pc"
+    assert name_from(".hidden") == "hidden"
+    assert name_from("a b/c") == "a-b-c"
+    assert name_from("") == "host"
+}
+
+test "config round trips" {
+    provide { std.sys.Host } {
+        let text = render_config([
+            host("box", .None, lb.config.Os.Linux, OsSource.Local),
+            host("pc", .Some("my-desktop"), lb.config.Os.Windows, OsSource.Probed),
+            host("gone", .Some("asleep"), lb.config.Os.Linux, OsSource.Assumed),
+        ])
+        let cfg = lb.config.parse(text)?
+        assert cfg.listen == lb.config.DEFAULT_LISTEN
+        assert cfg.hosts.len() == 3
+        assert cfg.hosts[0].is_local() && cfg.hosts[0].name == "box"
+        assert cfg.hosts[1].ssh == .Some("my-desktop") && cfg.hosts[1].os == lb.config.Os.Windows
+        assert cfg.hosts[2].ssh == .Some("asleep") && cfg.hosts[2].os == lb.config.Os.Linux
+        assert text.contains("could not ask this machine")
+        // No hosts at all is still a valid config.
+        assert lb.config.parse(render_config([]))?.hosts.is_empty()
+        // Odd characters are quoted for TOML.
+        let odd = render_config([host("q", .Some("a\"b"), lb.config.Os.Linux, OsSource.Flag)])
+        assert lb.config.parse(odd)?.hosts[0].ssh == .Some("a\"b")
+    }
+}
+
+test "toml strings are quoted like Rust's toml crate" {
+    assert toml_str("me@box") == "\"me@box\""
+    assert toml_str("a\"b") == "'a\"b'"
+    assert toml_str("a\"b'c") == "\"\"\"a\"b'c\"\"\""
+    assert toml_str("a\\b'c") == "'''a\\b'c'''"
+    assert toml_str("a\x01\"\x7f") == "\"a\\u0001\\\"\\u007F\""
+}
+
+test "os from probe output" {
+    assert classify_os("Windows_NT $$env:OS; uname -s\r\n") == .Some(lb.config.Os.Windows)
+    assert classify_os("%OS%\r\nWindows_NT\r\n") == .Some(lb.config.Os.Windows)
+    assert classify_os("%OS% :OS\nLinux\n") == .Some(lb.config.Os.Linux)
+    assert classify_os("%OS% :OS\nDarwin\n") is .None
+    assert classify_os("") is .None
+}
+
+test "ssh config aliases" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("lb-init")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path().clone()
+        std.sys.Fs.make_dir_all("$d/conf.d")?
+        std.sys.write_text("$d/conf.d/work.conf", "Host build\n  HostName build.example.com\n")?
+        std.sys.write_text("$d/conf.d/skip.txt", "Host nope\n")?
+        std.sys.write_text("$d/config", "Include $d/conf.d/*.conf\n# Host commented\nHost pc laptop\n  User me\nhost=box\nHost *.lan !x\nMatch all\nHost pc\nHost \"quoted\"\n")?
+        assert ssh_aliases("$d/config") == ["build", "pc", "laptop", "box", "quoted"]
+        assert ssh_aliases("$d/missing").is_empty()
+    }
+}
+
+test "picking hosts" {
+    let aliases: Vec<str> = ["pc", "laptop", "tf-server"]
+    let names: Vec<str> = []
+    for h in pick_aliases("1 3, 1 extra", aliases)? { names.push(h.name.clone()) }
+    assert names == ["pc", "tf-server", "extra"]
+    assert pick_aliases("", aliases)?.is_empty()
+    assert (try pick_aliases("4", aliases)).is_err()
+    assert (try pick_aliases("0", aliases)).is_err()
+}
+
+test "unit points at the binary" {
+    let u = render_unit("/opt/lb/bin/lb", .None)
+    assert u.contains("\nExecStart=/opt/lb/bin/lb serve\n")
+    assert u.starts_with("# systemd user unit")
+    assert !u.contains("%h/.local/bin/lb")
+    assert u.contains("[Install]\nWantedBy=default.target")
+    assert std.text.count(u, "ExecStart=") == 1
+    let u = render_unit("/home/a b/lb", .Some("/etc/lb/100%.toml"))
+    assert u.contains("\nExecStart=\"/home/a b/lb\" serve --config \"/etc/lb/100%%.toml\"\n")
+    assert systemd_quote("a$$b\"c\\") == r#""a$$b\"c\\""#
+}

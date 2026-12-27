@@ -94,42 +94,27 @@ test "a log comes with its headers" {
     }
 }
 
-fn save_text(c: Client, to: str) -> str needs { Http } { if (try c.out_to_file("7", to)) is .Ok(b) { "$b" } else { "broken" } }
+fn out_text(c: Client) -> str needs { Http } { if (try c.out("7")) is .Ok(b) { if b is .Some(d) { std.text.from_utf8_lossy(d) } else { "none" } } else { "broken" } }
 
 fn unit_text(r: Result<(), ClientError>) -> str { if r is .Err(e) { "$e" } else { "ok" } }
 
-test "a file is sent and saved as it is" {
+test "a pack is sent and --out files come back as they are" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        std.test.with_temp_dir("lb-client", { dir =>
-            let (from, to) = ("$dir/pack", "$dir/out")
-            let data = "0123456789".repeat(70_000)
-            std.sys.write_text(from, data)?
-            let (got, asked) = against("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", data.len(),
-                { c => unit_text(try c.upload_snapshot_file("abc", from, .Some("b1"), .Some("s"))) })?
-            assert got == "ok"
-            assert asked.starts_with("PUT /snapshots/abc?base=b1&scope=s HTTP/1.1\r\n") && asked.contains("content-type: application/octet-stream\r\nContent-Length: 700000\r\n\r\n0123")
-            assert asked.ends_with(data)
+        let data = "0123456789".repeat(70_000)
+        let (got, asked) = against("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", data.len(),
+            { c => unit_text(try c.upload_snapshot("abc", std.bytes.of_str(data), .Some("b1"), .Some("s"))) })?
+        assert got == "ok"
+        assert asked.starts_with("PUT /snapshots/abc?base=b1&scope=s HTTP/1.1\r\n") && asked.contains("content-type: application/octet-stream\r\nContent-Length: 700000\r\n\r\n0123")
+        assert asked.ends_with(data)
 
-            // Refused before all of it was sent: the answer counts, not the broken pipe.
-            std.sys.write_text(from, data.repeat(40))?
-            let (got, _) = against("HTTP/1.1 409 Conflict\r\nContent-Length: 27\r\n\r\n{\"error\":\"no\",\"code\":\"base\"}", 0,
-                { c => unit_text(try c.upload_snapshot_file("abc", from, .None, .None)) })?
-            assert got.starts_with("daemon error 409 ")
-            let (got, _) = against("", 0, { c =>
-                let _ = try c.jobs()
-                unit_text(try c.upload_snapshot_file("abc", "$dir/none", .None, .None))
-            })?
-            assert got == "cannot read $dir/none: No such file or directory (os error 2)"
+        // Refused before all of it was sent: the answer counts, not the broken pipe.
+        let (got, _) = against("HTTP/1.1 409 Conflict\r\nContent-Length: 27\r\n\r\n{\"error\":\"no\",\"code\":\"base\"}", 0,
+            { c => unit_text(try c.upload_snapshot("abc", std.bytes.of_str(data.repeat(40)), .None, .None)) })?
+        assert got.starts_with("daemon error 409 ")
 
-            assert against("HTTP/1.1 200 OK\r\nContent-Length: 700000\r\n\r\n|$data", 0, { c => save_text(c, to) })?.0 == "true"
-            assert std.sys.Fs.read_text(to)? == data
-            // Broken off: nothing is left behind. None there: the file isn't touched.
-            assert against("HTTP/1.1 200 OK\r\nContent-Length: 700001\r\n\r\n|$data", 0, { c => save_text(c, to) })?.0 == "broken"
-            assert !std.sys.Fs.exists(to)?
-            std.sys.write_text(to, "old")?
-            assert against("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n", 0, { c => save_text(c, to) })?.0 == "false"
-            assert std.sys.Fs.read_text(to)? == "old"
-        })?
+        assert against("HTTP/1.1 200 OK\r\nContent-Length: 700000\r\n\r\n|$data", 0, out_text)?.0 == data
+        assert against("HTTP/1.1 200 OK\r\nContent-Length: 700001\r\n\r\n|$data", 0, out_text)?.0 == "broken"
+        assert against("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n", 0, out_text)?.0 == "none"
     }
 }
 

@@ -1,0 +1,775 @@
+/// A small command-line parser that behaves like Rust's clap 4.6, which the original lb used: the
+/// same grammar, help, usage errors, suggestions and colours, to the byte. `std.cli` words all of
+/// these differently. It knows only what lb's own table ([[lb.args.table]]) needs: at most one
+/// positional argument per command, options with one value, no groups that exclude each other.
+namespace lb.clap
+
+/// How an argument's value is checked. [[lb.args.check]] holds the checks.
+@derive(Copy, Eq)
+pub enum Kind { Flag, Help, Version, Str, Path, Choice, U32, U16, Host, Gpus, Size, Duration, Env, Secret }
+
+pub struct Arg {
+    pub id: str
+    pub short: str = ""
+    /// Without `short` and `long` this is the positional argument.
+    pub long: str = ""
+    /// Name of the value in help.
+    pub val: str = ""
+    pub help: str = ""
+    pub kind: Kind = Kind.Flag
+    /// Environment variable used when the option isn't given.
+    pub env: str = ""
+    /// Don't show the variable's value in help.
+    pub hide_env: bool = false
+    pub def: str = ""
+    pub choices: Vec<str> = []
+    /// May be repeated.
+    pub multi: bool = false
+    /// Several values may come in one, separated by commas.
+    pub split: bool = false
+    pub must: bool = false
+    /// Required when this other argument is missing.
+    pub unless: str = ""
+    pub conflicts: Vec<str> = []
+    /// Another argument this one needs.
+    pub need: str = ""
+    /// Everything from the first value on belongs to this argument, options included.
+    pub rest: bool = false
+    /// Listed with its command's own arguments in some usage lines (clap's derive puts the
+    /// arguments of a struct in a group).
+    pub grouped: bool = false
+    /// Place in the option list.
+    pub ord: u64 = 0
+}
+
+/// A command. One with `subs` needs a subcommand, and has a `help` one.
+pub struct Cmd {
+    pub name: str
+    /// The whole command, such as `lb colab setup`. [[build]] fills it in.
+    pub bin: str = ""
+    pub about: str = ""
+    /// Printed after the options.
+    pub after: str = ""
+    pub alias: str = ""
+    pub hide: bool = false
+    /// Without `--help` (the `help` command itself).
+    pub bare: bool = false
+    pub args: Vec<Arg> = []
+    pub subs: Vec<Cmd> = []
+}
+
+/// Where a value came from, weakest first.
+@derive(Copy, Eq)
+pub enum Src { Default, Env, Line }
+
+pub fn Src.rank(s: Src) -> u64 { match s { .Default => 0, .Env => 1, .Line => 2 } }
+
+/// An argument that has a value. The id `""` stands for the group of `grouped` arguments.
+pub struct Hit {
+    pub id: str
+    pub src: Src
+    pub vals: Vec<str> = []
+}
+
+/// What a command line says: the command (`["colab", "setup"]`) and its arguments.
+pub struct Matches {
+    pub path: Vec<str> = []
+    pub hits: Vec<Hit> = []
+}
+
+pub fn Matches.flag(m: Matches, id: str) -> bool { m.str(id) is .Some(_) }
+
+pub fn Matches.str(m: Matches, id: str) -> Option<str> {
+    for h in m.hits { if h.id == id && h.vals.len() > 0 { return .Some(h.vals[0].clone()) } }
+    .None
+}
+
+pub fn Matches.all(m: Matches, id: str) -> Vec<str> {
+    for h in m.hits { if h.id == id { return h.vals.clone() } }
+    []
+}
+
+/// Parsing ended early: help or the version (for stdout, exit 0), or an error (stderr, exit 2).
+/// `text` has colours in it, see [[plain]].
+pub struct Stop {
+    pub text: str
+    pub err: bool
+}
+
+// ---- Colours ----
+
+const LIT: str = "\x1b[1m"
+const HEAD: str = "\x1b[1m\x1b[4m"
+const ERR: str = "\x1b[1m\x1b[31m"
+const GOOD: str = "\x1b[32m"
+const BAD: str = "\x1b[33m"
+const OFF: str = "\x1b[0m"
+
+fn paint(style: str, s: str) -> str { "$style$s$OFF" }
+pub fn lit(s: str) -> str { paint(LIT, s) }
+
+/// `s` without escape sequences and control characters (but with tabs and line ends), the way
+/// clap prints when there are no colours.
+pub fn plain(s: str) -> str {
+    let out = ""
+    // 0: text, 1: after ESC, 2: in `ESC [ ... letter`
+    let state: u64 = 0
+    for c: u32 in s.chars() {
+        if c == 27 {
+            state = 1
+        } else if state == 1 {
+            state = if c == 91 { 2 } else { 0 }
+        } else if state == 2 {
+            if c >= 64 && c < 127 { state = 0 }
+        } else if (c >= 32 || (c >= 9 && c <= 13 && c != 11)) && c != 127 {
+            out.push_scalar(c)
+        }
+    }
+    out
+}
+
+/// Whether to colour what goes to a terminal or not, by the rules of Rust's anstream.
+pub fn colour(tty: bool) -> bool needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("NO_COLOR") is .Some(_) { return false }
+    if std.sys.Env.var_non_empty("CLICOLOR_FORCE") is .Some(_) { return true }
+    let cli = std.sys.Env.var("CLICOLOR")
+    if cli is .Some(v) && v == "0" { return false }
+    let term = std.sys.Env.var("TERM")
+    tty && ((term is .Some(t) && t != "dumb") || cli is .Some(_) || std.sys.Env.var("CI") is .Some(_))
+}
+
+// ---- The table ----
+
+pub fn Arg.positional(a: Arg) -> bool { a.short.is_empty() && a.long.is_empty() }
+pub fn Arg.takes_value(a: Arg) -> bool { !(a.kind is .Flag | .Help | .Version) }
+
+/// `--name <NAME>`, `<ID>` or `[ID]`.
+fn Arg.styled(a: Arg, must: bool) -> str {
+    if a.positional() {
+        let dots = if a.multi { "..." } else { "" }
+        return if must { "<${a.val}>$dots" } else { "[${a.val}]$dots" }
+    }
+    let name = lit(if a.long.is_empty() { "-${a.short}" } else { "--${a.long}" })
+    if a.takes_value() { "$name <${a.val}>" } else { name }
+}
+
+pub fn Arg.show(a: Arg) -> str { plain(a.styled(a.must)) }
+
+pub fn Cmd.arg(c: Cmd, id: str) -> Option<u64> {
+    for i in 0..c.args.len() { if c.args[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn Cmd.long(c: Cmd, name: str) -> Option<u64> {
+    if name.is_empty() { return .None }
+    for i in 0..c.args.len() { if c.args[i].long == name { return .Some(i) } }
+    .None
+}
+
+fn Cmd.short(c: Cmd, name: str) -> Option<u64> {
+    for i in 0..c.args.len() { if c.args[i].short == name { return .Some(i) } }
+    .None
+}
+
+pub fn Cmd.pos(c: Cmd) -> Option<u64> {
+    for i in 0..c.args.len() { if c.args[i].positional() { return .Some(i) } }
+    .None
+}
+
+pub fn Cmd.sub(c: Cmd, name: str) -> Option<u64> {
+    for i in 0..c.subs.len() {
+        if c.subs[i].name == name || (!c.subs[i].alias.is_empty() && c.subs[i].alias == name) { return .Some(i) }
+    }
+    .None
+}
+
+pub const HELP_ABOUT: str = "Print this message or the help of the given subcommand(s)"
+
+/// The implicit `help` command of the command called `parent`.
+fn help_cmd(parent: str) -> Cmd {
+    Cmd {
+        name: "help",
+        bin: "$parent help",
+        about: HELP_ABOUT.clone(),
+        bare: true,
+        args: [Arg { id: "subcommand", val: "COMMAND", help: "Print help for the subcommand(s)", kind: .Str, multi: true }],
+    }
+}
+
+/// Finish a table: give every command the root's options, `--help`, a `help` subcommand (last) and
+/// its full name. `depth` is 0 for the root, whose own arguments are the global ones.
+pub fn build(move c: Cmd, version: bool) -> Cmd {
+    let globals = c.args.clone()
+    c.bin = c.name.clone()
+    finish(mut c, [], globals)
+    if version {
+        c.args.push(Arg { id: "version", short: "V", long: "version", help: "Print version", kind: .Version, ord: 999 })
+    }
+    c
+}
+
+fn finish(mut c: Cmd, own_globals: Vec<Arg>, globals: Vec<Arg>) {
+    let ord = 0
+    for a in mut c.args {
+        if !a.positional() {
+            a.ord = ord
+            ord += 1
+        }
+    }
+    // A group of the root's own arguments isn't one of its subcommands'.
+    for g in own_globals { c.args.push(Arg { grouped: false, ..g.clone() }) }
+    c.args.push(Arg { id: "help", short: "h", long: "help", help: "Print help", kind: .Help, ord: 999 })
+    if c.subs.is_empty() { return }
+    let bin = c.bin.clone()
+    let shared = globals.clone()
+    for i in 0..shared.len() { shared[i].ord = i }
+    for s in mut c.subs {
+        s.bin = "$bin ${s.name}"
+        finish(mut s, shared, globals)
+    }
+    c.subs.push(help_cmd(bin))
+}
+
+// ---- Usage and help ----
+
+/// The usage line after `Usage: `. `used` are arguments to show, `reqs` the required ones; with
+/// nothing used it is the general form with `[OPTIONS]`.
+fn usage(c: Cmd, used: Vec<str>, reqs: Vec<str>) -> str {
+    let parts: Vec<str> = [lit(c.bin)]
+    let show = reqs.clone()
+    show.append_cloned(used)
+    let group = used.contains("")
+    if used.is_empty() && !c.bare { parts.push("[OPTIONS]") }
+    for id in show {
+        if c.arg(id) is .Some(i) && !c.args[i].positional() && !(group && c.args[i].grouped) {
+            let s = c.args[i].styled(true)
+            if !parts.contains(s) { parts.push(s) }
+        }
+    }
+    if group {
+        let names: Vec<str> = []
+        for a in c.args {
+            if a.grouped { names.push(if a.positional() { a.val.clone() } else { a.show() }) }
+        }
+        parts.push("<${std.text.join(names, "|")}>")
+    }
+    if c.pos() is .Some(p) && !(group && c.args[p].grouped) {
+        parts.push(c.args[p].styled(show.contains(c.args[p].id)))
+    }
+    if !c.subs.is_empty() { parts.push("<COMMAND>") }
+    std.text.join(parts, " ")
+}
+
+pub fn required(c: Cmd) -> Vec<str> { [a.id.clone() for a in c.args if a.must] }
+
+/// `[env: X=y] [default: z] [possible values: a, b]`
+fn specs(a: Arg) -> str needs { std.sys.Env } {
+    let out: Vec<str> = []
+    if !a.env.is_empty() {
+        let v = std.sys.Env.var(a.env)
+        out.push(if a.hide_env { "[env: ${a.env}]" } else { "[env: ${a.env}=${v ?? ""}]" })
+    }
+    if !a.def.is_empty() { out.push("[default: ${a.def}]") }
+    if !a.choices.is_empty() { out.push("[possible values: ${std.text.join(a.choices, ", ")}]") }
+    std.text.join(out, " ")
+}
+
+fn sort_key(a: Arg) -> str {
+    if a.short.is_empty() { return a.long.clone() }
+    let low = a.short.ascii_lower_str()
+    if low == a.short { "${low}0" } else { "${low}1" }
+}
+
+/// A command's options in the order help lists them.
+pub fn options(c: Cmd) -> Vec<Arg> {
+    let opts = [a.clone() for a in c.args if !a.positional()]
+    opts.sort_by(|a: Arg, b: Arg| -> Ordering { a.ord.cmp(b.ord).then(sort_key(a).cmp(sort_key(b))) })
+    opts
+}
+
+/// Lines of `left   right`, the right sides in one column.
+fn columns(title: str, rows: Vec<(str, str)>) -> str {
+    let wide = 2
+    for r in rows { wide = std.num.max(wide, plain(r.0).char_count()) }
+    let lines: Vec<str> = [paint(HEAD, "$title:")]
+    for r in rows {
+        let pad = " ".repeat(wide - plain(r.0).char_count() + 2)
+        lines.push("  ${r.0}$pad${r.1}")
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn help(c: Cmd) -> str needs { std.sys.Env } {
+    let parts: Vec<str> = []
+    if !c.about.is_empty() { parts.push(c.about.clone()) }
+    parts.push("${paint(HEAD, "Usage:")} ${usage(c, [], required(c))}")
+    let rows: Vec<(str, str)> = []
+    for s in c.subs {
+        if s.hide { continue }
+        let alias = if s.alias.is_empty() { "" } else { " [alias: ${s.alias}]" }
+        rows.push((lit(s.name), "${s.about}$alias"))
+    }
+    if !rows.is_empty() { parts.push(columns("Commands", rows)) }
+    if c.pos() is .Some(p) {
+        let a = c.args[p].clone()
+        parts.push(columns("Arguments", [(a.styled(a.must), "${a.help} ${specs(a)}".trim())]))
+    }
+    let opts: Vec<(str, str)> = []
+    for a in options(c) {
+        let short = if a.short.is_empty() { "    " } else { "${lit("-${a.short}")}, " }
+        opts.push(("$short${a.styled(true)}", "${a.help} ${specs(a)}".trim()))
+    }
+    if !opts.is_empty() { parts.push(columns("Options", opts)) }
+    if !c.after.is_empty() { parts.push(c.after.clone()) }
+    "${std.text.join(parts, "\n\n").trim_end()}\n"
+}
+
+// ---- Errors ----
+
+fn bad(s: str) -> str { "'${paint(BAD, s)}'" }
+fn good(s: str) -> str { "'${paint(GOOD, s)}'" }
+
+/// An error message with its tips and usage line (`""`: none).
+fn error(c: Cmd, msg: str, tips: Vec<str>, usage: str) -> Stop {
+    let t = "${paint(ERR, "error:")} $msg"
+    if !tips.is_empty() { t.push("\n") }
+    for tip in tips { t.push("\n  ${paint(GOOD, "tip:")} $tip") }
+    if !usage.is_empty() { t.push("\n\n${paint(HEAD, "Usage:")} $usage") }
+    t.push(if c.bare { "\n" } else { "\n\nFor more information, try '${lit("--help")}'.\n" })
+    Stop { text: t, err: true }
+}
+
+/// The error for an argument of the command at `path` that isn't UTF-8.
+pub fn not_utf8(root: Cmd, path: Vec<str>) -> Stop {
+    let c = root.clone()
+    for name in path { if c.sub(name) is .Some(i) { c = c.subs[i].clone() } }
+    error(c, "invalid UTF-8 was detected in one or more arguments", [], usage(c, [], required(c)))
+}
+
+fn listed(title: str, vals: Vec<str>) -> str {
+    let out = [paint(GOOD, if v.contains(" ") { v.fmt_quoted() } else { v.clone() }) for v in vals]
+    "\n  [$title: ${std.text.join(out, ", ")}]"
+}
+
+/// The error for the value `v` of `a`; `why` says what is wrong with it.
+fn value_error(c: Cmd, a: Arg, v: str, why: str) -> Stop {
+    let name = a.show()
+    if v.is_empty() && (why.is_empty() || a.kind is .Path | .Choice) {
+        let vals = if a.choices.is_empty() { "" } else { listed("possible values", a.choices) }
+        return error(c, "a value is required for ${bad(name)} but none was supplied$vals", [], "")
+    }
+    let msg = "invalid value ${bad(v)} for '${lit(name)}'"
+    if !(a.kind is .Choice) { return error(c, "$msg: $why", [], "") }
+    let like = similar(v, a.choices)
+    let tips: Vec<str> = []
+    if like.len() > 0 { tips.push("a similar value exists: ${good(like[like.len() - 1])}") }
+    error(c, "$msg${listed("possible values", a.choices)}", tips, "")
+}
+
+/// How alike two words are, from 0 to 1 (Jaro).
+pub fn jaro(a: str, b: str) -> f64 {
+    let x = [ch for ch in a.chars()]
+    let y = [ch for ch in b.chars()]
+    if x.is_empty() && y.is_empty() { return 1.0 }
+    if x.is_empty() || y.is_empty() { return 0.0 }
+    let half = std.num.max(x.len(), y.len()) / 2
+    let range = if half > 0 { half - 1 } else { 0 }
+    let hit_x = [false for _ in 0..x.len()]
+    let hit_y = [false for _ in 0..y.len()]
+    let same: u64 = 0
+    for i in 0..x.len() {
+        let from = if i > range { i - range } else { 0 }
+        for j in from..std.num.min(y.len(), i + range + 1) {
+            if x[i] == y[j] && !hit_y[j] {
+                hit_x[i] = true
+                hit_y[j] = true
+                same += 1
+                break
+            }
+        }
+    }
+    if same == 0 { return 0.0 }
+    let moved: u64 = 0
+    let j = 0
+    for i in 0..x.len() {
+        if !hit_x[i] { continue }
+        while j < y.len() && !hit_y[j] { j += 1 }
+        if j < y.len() && x[i] != y[j] { moved += 1 }
+        j += 1
+    }
+    let m = same.to_f64()
+    (m / x.len().to_f64() + m / y.len().to_f64() + (same - moved / 2).to_f64() / m) / 3.0
+}
+
+/// The words of `among` that are like `v`, the most alike last.
+fn similar(v: str, among: Vec<str>) -> Vec<str> {
+    let found: Vec<(f64, str)> = []
+    for w in among {
+        let score = jaro(v, w)
+        if score > 0.7 {
+            let at = 0
+            while at < found.len() && found[at].0 <= score { at += 1 }
+            found.insert(at, (score, w.clone())) ?? ()
+        }
+    }
+    [f.1.clone() for f in found]
+}
+
+/// Every name a subcommand can be called by.
+pub fn names(c: Cmd) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in c.subs {
+        out.push(s.name.clone())
+        if !s.alias.is_empty() { out.push(s.alias.clone()) }
+    }
+    out
+}
+
+// ---- Parsing ----
+
+/// One command's arguments while they are read.
+struct Level {
+    hits: Vec<Hit> = []
+    /// The argument whose values are being collected, and those values.
+    open: Option<u64> = .None
+    vals: Vec<str> = []
+}
+
+fn Level.index(l: Level, id: str) -> Option<u64> {
+    for i in 0..l.hits.len() { if l.hits[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Was it given on the command line or in the environment?
+fn Level.given(l: Level, id: str) -> bool {
+    l.index(id) is .Some(i) && !(l.hits[i].src is .Default)
+}
+
+fn Level.given_ids(l: Level) -> Vec<str> { [h.id.clone() for h in l.hits if !(h.src is .Default)] }
+
+/// Note that `a` has a value, and so has its group.
+fn Level.start(mut l: Level, a: Arg, src: Src) -> u64 {
+    let at = l.index(a.id) ?? l.hits.len()
+    if at == l.hits.len() { l.hits.push(Hit { id: a.id.clone(), src }) } else { l.hits[at].src = src }
+    if a.grouped && l.index("") is .None { l.hits.push(Hit { id: "", src }) }
+    at
+}
+
+/// Take the values of argument `i`.
+fn Level.take(mut l: Level, c: Cmd, i: u64, raw: Vec<str>, src: Src) needs { std.sys.Env } fails { Stop } {
+    l.settle(c)?
+    let a = c.args[i].clone()
+    if a.kind is .Help { fail Stop { text: help(c), err: false } }
+    if a.kind is .Version { fail Stop { text: "${c.name} ${lb.version.version()}\n", err: false } }
+    if a.takes_value() && raw.is_empty() { fail value_error(c, a, "", "") }
+    if !a.multi && l.index(a.id) is .Some(old) {
+        // Some callers go on to another error; clap has forgotten the first value by then.
+        let _ = l.hits.try_remove(old)
+        fail error(c, "the argument ${bad(a.show())} cannot be used multiple times", [], usage(c, [], required(c)))
+    }
+    let at = l.start(a, src)
+    if !a.takes_value() {
+        l.hits[at].vals.push("true")
+        return
+    }
+    let vals: Vec<str> = []
+    for r in raw {
+        if a.split { vals.append_move(r.split(",")) } else { vals.push(r.clone()) }
+    }
+    for v in vals {
+        if lb.args.check(a, v) is .Some(why) { fail value_error(c, a, v, why) }
+        l.hits[at].vals.push(v.clone())
+    }
+}
+
+/// Finish the argument whose values were being collected.
+fn Level.settle(mut l: Level, c: Cmd) needs { std.sys.Env } fails { Stop } {
+    let .Some(i) = l.open else { return }
+    l.open = .None
+    let vals = l.vals.clone()
+    l.vals = []
+    l.take(c, i, vals, .Line)?
+}
+
+/// Where an option leaves the parser.
+@derive(Copy, Eq)
+enum Next { Done, Value, Positional }
+
+/// An unknown option; `rest` is what follows it.
+fn unknown_long(c: Cmd, mut l: Level, name: str, rest: [str]) -> Stop needs { std.sys.Env } {
+    l.settle(c) ?? ()
+    let longs = [a.long.clone() for a in c.args if !a.long.is_empty()]
+    let like = similar(name, longs)
+    let tips: Vec<str> = []
+    let found = like.len() > 0
+    if found {
+        let flag = like[like.len() - 1].clone()
+        tips.push("a similar argument exists: ${good("--$flag")}")
+        if c.long(flag) is .Some(i) { l.start(c.args[i], .Line) }
+    }
+    let used = [id.clone() for id in l.given_ids() if !id.is_empty()]
+    let other: Option<str> = if found { .None } else { other_command(c, name, rest) }
+    if c.pos() is .Some(p) && (c.args[p].rest || !(found || other is .Some(_))) {
+        tips.push("to pass ${bad("--$name")} as a value, use ${good("-- --$name")}")
+    }
+    if other is .Some(o) { tips.push("${good(o)} exists") }
+    error(c, "unexpected argument ${bad("--$name")} found", tips, usage(c, used, required(c)))
+}
+
+/// `run --name` for an option that belongs to a subcommand named later on the line.
+fn other_command(c: Cmd, name: str, rest: [str]) -> Option<str> {
+    let best: Option<str> = .None
+    let best_at = rest.len()
+    for s in c.subs {
+        let like = similar(name, [a.long.clone() for a in s.args if !a.long.is_empty()])
+        if like.is_empty() { continue }
+        for i in 0..best_at {
+            if rest[i] == s.name {
+                best_at = i
+                best = .Some("${s.name} --${like[like.len() - 1]}")
+                break
+            }
+        }
+    }
+    best
+}
+
+/// `--name` or `--name=value`.
+fn read_long(c: Cmd, mut l: Level, arg: str, rest: [str]) -> Next needs { std.sys.Env } fails { Stop } {
+    let eq = arg.find("=") ?? arg.len()
+    let name = arg[2..eq].clone()
+    let .Some(i) = c.long(name) else {
+        if c.pos() is .Some(p) && c.args[p].rest { return .Positional }
+        fail unknown_long(c, mut l, name, rest)
+    }
+    if eq == arg.len() {
+        if !c.args[i].takes_value() {
+            l.take(c, i, [], .Line)?
+            return .Done
+        }
+        l.settle(c)?
+        l.open = .Some(i)
+        return .Value
+    }
+    let value = arg[eq + 1..].clone()
+    if c.args[i].takes_value() {
+        l.take(c, i, [value], .Line)?
+        return .Done
+    }
+    let used: Vec<str> = []
+    for id in l.given_ids() { if !(c.arg(id) is .Some(k) && c.args[k].must) { used.push(id.clone()) } }
+    used.push(c.args[i].id.clone())
+    l.settle(c) ?? ()
+    let msg = "unexpected value ${bad(value)} for '${lit(c.args[i].show())}' found; no more were expected"
+    fail error(c, msg, [], usage(c, used, required(c)))
+}
+
+/// `-q`, `-qn5`, `-n=5`.
+fn read_short(c: Cmd, mut l: Level, arg: str) -> Next needs { std.sys.Env } fails { Stop } {
+    let flags: Vec<str> = []
+    for ch: u32 in arg[1..].chars() { flags.push(std.text.from_scalar(ch)) }
+    if c.pos() is .Some(p) && c.args[p].rest {
+        for f in flags { if c.short(f) is .None { return .Positional } }
+    }
+    let at = 1
+    for f in flags {
+        at += f.len()
+        let .Some(i) = c.short(f) else {
+            l.settle(c) ?? ()
+            let tips: Vec<str> = []
+            if c.pos() is .Some(_) { tips.push("to pass ${bad("-$f")} as a value, use ${good("-- -$f")}") }
+            fail error(c, "unexpected argument ${bad("-$f")} found", tips, usage(c, [], required(c)))
+        }
+        if !c.args[i].takes_value() {
+            l.take(c, i, [], .Line)?
+            continue
+        }
+        if at == arg.len() {
+            l.settle(c)?
+            l.open = .Some(i)
+            return .Value
+        }
+        let from = if arg.byte(at) == '=' { at + 1 } else { at }
+        l.take(c, i, [arg[from..].clone()], .Line)?
+        return .Done
+    }
+    .Done
+}
+
+/// A word that fits nowhere.
+fn stray(c: Cmd, arg: str, trailing: bool) -> Stop {
+    let use = usage(c, [], required(c))
+    if trailing && c.sub(arg) is .Some(_) {
+        let tip = "subcommand ${good(arg)} exists; to use it, remove the ${bad("--")} before it"
+        return error(c, "unexpected argument ${bad(arg)} found", [tip], use)
+    }
+    if !c.subs.is_empty() {
+        let like = similar(arg, names(c))
+        let tips: Vec<str> = []
+        if !like.is_empty() {
+            let word = if like.len() == 1 { "a similar subcommand exists" } else { "some similar subcommands exist" }
+            tips.push("$word: ${std.text.join([good(w) for w in like], ", ")}")
+        }
+        return error(c, "unrecognized subcommand ${bad(arg)}", tips, use)
+    }
+    let tips: Vec<str> = []
+    if !trailing && c.pos() is .Some(_) && arg.len() > 1 && arg.starts_with("-") {
+        tips.push("to pass ${bad(arg)} as a value, use ${good("-- $arg")}")
+    }
+    error(c, "unexpected argument ${bad(arg)} found", tips, use)
+}
+
+/// What `lb help colab setup` prints.
+fn help_for(c: Cmd, path: [str]) -> Stop needs { std.sys.Env } {
+    if path.is_empty() { return Stop { text: help(c), err: false } }
+    if c.sub(path[0]) is .Some(i) { return help_for(c.subs[i], path[1..]) }
+    error(c, "unrecognized subcommand ${bad(path[0])}", [], usage(c, [], required(c)))
+}
+
+/// Parse `args`, which are for `c`. Fails with help, the version or an error to print.
+pub fn parse(c: Cmd, args: [str]) -> Matches needs { std.sys.Env } fails { Stop } {
+    let l = Level {}
+    let below: Option<Matches> = .None
+    let at = 0
+    let trailing = false
+    let wants_value = false
+    let pos_done = false
+    while at < args.len() {
+        let arg = args[at].clone()
+        at += 1
+        if !trailing {
+            if !wants_value && !c.subs.is_empty() {
+                if arg == "help" { fail help_for(c, args[at..]) }
+                if c.sub(arg) is .Some(i) {
+                    let m = parse(c.subs[i], args[at..])?
+                    m.path.insert(0, c.subs[i].name.clone()) ?? ()
+                    below = .Some(m)
+                    break
+                }
+            }
+            if arg == "--" {
+                trailing = true
+                continue
+            }
+            let next = if arg.starts_with("--") {
+                read_long(c, mut l, arg, args[at..])?
+            } else if arg.starts_with("-") && arg.len() > 1 {
+                read_short(c, mut l, arg)?
+            } else {
+                Next.Positional
+            }
+            if !(next is .Positional) {
+                wants_value = next is .Value
+                continue
+            }
+            if wants_value {
+                l.vals.push(arg)
+                wants_value = false
+                continue
+            }
+        }
+        let .Some(p) = c.pos() else {
+            l.settle(c) ?? ()
+            fail stray(c, arg, trailing)
+        }
+        if pos_done {
+            l.settle(c) ?? ()
+            fail stray(c, arg, trailing)
+        }
+        if c.args[p].rest { trailing = true }
+        if !(l.open is .Some(o) && o == p) { l.settle(c)? }
+        l.open = .Some(p)
+        l.vals.push(arg)
+        pos_done = !c.args[p].multi
+    }
+    l.settle(c)?
+    for i in 0..c.args.len() {
+        if c.args[i].env.is_empty() || l.index(c.args[i].id) is .Some(_) { continue }
+        if std.sys.Env.var(c.args[i].env) is .Some(v) { l.take(c, i, [v.clone()], .Env)? }
+    }
+    for i in 0..c.args.len() {
+        if c.args[i].def.is_empty() || l.index(c.args[i].id) is .Some(_) { continue }
+        l.take(c, i, [c.args[i].def.clone()], .Default)?
+    }
+    validate(c, l, below is .Some(_))?
+    let .Some(m) = below else { return Matches { hits: l.hits } }
+    // An option given before the subcommand counts for it too.
+    for h in l.hits {
+        let k = 0
+        while k < m.hits.len() && m.hits[k].id != h.id { k += 1 }
+        if k == m.hits.len() { m.hits.push(h.clone()) } else if h.src.rank() > m.hits[k].src.rank() { m.hits[k] = h.clone() }
+    }
+    m
+}
+
+/// The given arguments that `id` can't be used with.
+fn clashes(c: Cmd, l: Level, id: str) -> Vec<str> {
+    let .Some(me) = c.arg(id) else { return [] }
+    let out: Vec<str> = []
+    for o in l.given_ids() {
+        if o == id { continue }
+        if c.arg(o) is .Some(k) && (c.args[me].conflicts.contains(o) || c.args[k].conflicts.contains(id)) {
+            out.push(o.clone())
+        }
+    }
+    out
+}
+
+fn without(all: Vec<str>, some: Vec<str>) -> Vec<str> { [a.clone() for a in all if !some.contains(a)] }
+
+fn validate(c: Cmd, l: Level, has_sub: bool) needs { std.sys.Env } fails { Stop } {
+    let given = [id.clone() for id in l.given_ids() if !id.is_empty()]
+    let reqs = required(c)
+    if !c.subs.is_empty() && !has_sub {
+        if given.is_empty() { fail Stop { text: help(c), err: true } }
+        let msg = "${bad(c.bin)} requires a subcommand but one was not provided${listed("subcommands", names(c))}"
+        fail error(c, msg, [], usage(c, [], reqs))
+    }
+    for id in given {
+        let with = clashes(c, l, id)
+        if with.is_empty() { continue }
+        let shown: Vec<str> = []
+        for w in with { if c.arg(w) is .Some(k) { shown.push(c.args[k].show()) } }
+        let rest = if shown.len() == 1 {
+            " ${bad(shown[0])}"
+        } else {
+            ":${std.text.join(["\n  ${paint(BAD, s)}" for s in shown], "")}"
+        }
+        let left = without(given, with)
+        let used: Vec<str> = []
+        for g in left {
+            if c.arg(g) is .Some(k) && !c.args[k].need.is_empty() {
+                let n = c.args[k].need.clone()
+                if !left.contains(n) && !with.contains(n) { used.push(n) }
+            }
+        }
+        used.append_cloned(left)
+        let me = if c.arg(id) is .Some(k) { c.args[k].show() } else { "" }
+        fail error(c, "the argument ${bad(me)} cannot be used with$rest", [], usage(c, used, reqs))
+    }
+    for id in given {
+        if c.arg(id) is .Some(k) && !c.args[k].need.is_empty() && !reqs.contains(c.args[k].need) {
+            reqs.push(c.args[k].need.clone())
+        }
+    }
+    let missing = [r.clone() for r in reqs if !l.given(r) && clashes(c, l, r).is_empty()]
+    for a in c.args {
+        if !a.unless.is_empty() && !l.given(a.id) && !l.given(a.unless) { missing.push(a.id.clone()) }
+    }
+    if missing.is_empty() { return }
+    // Options first, then the positional argument.
+    let lines: Vec<str> = []
+    let last = ""
+    let want = reqs.clone()
+    want.append_cloned(missing)
+    for id in want {
+        if l.given(id) { continue }
+        let .Some(k) = c.arg(id) else { continue }
+        let s = "\n  ${paint(GOOD, plain(c.args[k].styled(true)))}"
+        if c.args[k].positional() { last = s } else if !lines.contains(s) { lines.push(s) }
+    }
+    let used = given.clone()
+    used.append_cloned(missing)
+    let msg = "the following required arguments were not provided:${std.text.join(lines, "")}$last"
+    fail error(c, msg, [], usage(c, used, reqs))
+}

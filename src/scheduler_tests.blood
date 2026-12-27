@@ -1,5 +1,10 @@
 namespace lb.scheduler
 
+/// An idle GPU with nothing of ours on it.
+fn GpuView.idle(vendor: lb.api.GpuVendor, mem_mb: u64) -> GpuView {
+    GpuView { vendor, mem_mb, free: true, open: true, share_used: 0, mem_room_mb: mem_mb }
+}
+
 const G: u64 = 1024
 
 /// An online, probed Linux host with `slots` slots and nothing on it.

@@ -1,0 +1,619 @@
+/// `lb init`: first-run setup. Writes a starter config (this machine plus machines from
+/// `~/.ssh/config`), installs and starts the systemd user service, then runs the `lb doctor` checks.
+namespace lb.init
+
+/// The unit in the repo, embedded so a prebuilt binary can install it.
+pub const UNIT_TEMPLATE: str = lb.assets.UNIT_TEMPLATE
+pub const UNIT_NAME: str = "loadbearer"
+
+/// One `--host [NAME=]ALIAS[:OS]`.
+@derive(Eq, Show)
+pub struct HostArg {
+    pub name: str
+    pub alias: str
+    pub os: Option<lb.config.Os>
+}
+
+pub fn parse_host_arg(s: str) -> HostArg fails { lb.Fail } {
+    let rest = s.clone()
+    let os: Option<lb.config.Os> = .None
+    if s.ends_with(":linux") {
+        rest = s[..s.len() - 6].clone()
+        os = .Some(lb.config.Os.Linux)
+    } else if s.ends_with(":windows") {
+        rest = s[..s.len() - 8].clone()
+        os = .Some(lb.config.Os.Windows)
+    }
+    let name = name_from(rest)
+    let alias = rest.clone()
+    if try_find(rest, "=") is .Some(at) {
+        name = rest[..at].clone()
+        alias = rest[at + 1..].clone()
+    }
+    if alias.is_empty() || alias.starts_with("-") || has_space(alias) { fail bad_host(s, "bad ssh alias") }
+    if !lb.config.is_safe_name(name) { fail bad_host(s, "the name must use only [A-Za-z0-9_.-]") }
+    HostArg { name, alias, os }
+}
+
+fn bad_host(s: str, why: str) -> lb.Fail {
+    lb.Fail.new("--host ${lb.debug_str(s)}: $why (want [NAME=]ALIAS[:linux|:windows])")
+}
+
+fn try_find(s: str, needle: str) -> Option<u64> {
+    let at: Option<u64> = try s.find(needle)
+    at
+}
+
+fn has_space(s: str) -> bool {
+    for c in s.chars() { if std.text.is_whitespace(c) { return true } }
+    false
+}
+
+/// A host name lb accepts, made from an ssh alias or a hostname.
+pub fn name_from(s: str) -> str {
+    let n: str = ""
+    for c in s.chars() {
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.'
+        // Leading dots go; at most 64 characters stay.
+        if (c == '.' && n.is_empty()) || n.len() == 64 { continue }
+        if ok { std.text.push_scalar(mut n, c) } else { n.push("-") }
+    }
+    if n.is_empty() { "host" } else { n }
+}
+
+fn asked_hostname() -> str needs { std.sys.Process } {
+    let said: Option<std.sys.Output> = try std.sys.Process.run_status(std.sys.command("hostname"))
+    if said is .Some(o) { o.stdout.clone() } else { "" }
+}
+
+/// This machine's short hostname as a host name.
+fn local_hostname() -> str needs { std.sys.Fs, std.sys.Process } {
+    let raw = lb.util.read_opt("/proc/sys/kernel/hostname")
+        ?? asked_hostname()
+    let short = raw.trim().split(".")[0].clone()
+    if short.is_empty() { "local" } else { name_from(short) }
+}
+
+/// `Host` aliases from an ssh config (and the files it `Include`s), without wildcard patterns, in
+/// file order.
+pub fn ssh_aliases(path: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    collect_aliases(path, mut out, 0)
+    out
+}
+
+fn collect_aliases(path: str, mut out: Vec<str>, depth: u32) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(text) = lb.util.read_opt(path) else { return }
+    for l in std.text.lines(text) {
+        let line = l.trim()
+        // The keyword ends at the first space or `=`.
+        let end: u64 = 0
+        while end < line.len() && !is_sep(line.byte(end)) { end += 1 }
+        if end == line.len() { continue }
+        let key = line[..end].clone()
+        while end < line.len() && is_sep(line.byte(end)) { end += 1 }
+        let args = std.text.split_whitespace(line[end..])
+        if std.text.eq_ignore_ascii_case(key, "host") {
+            for quoted in args {
+                let a = std.text.trim_matches(quoted, "\"")
+                let pattern = a.contains("*") || a.contains("?") || a.contains("!")
+                if !a.is_empty() && !pattern && !out.contains(a) { out.push(a) }
+            }
+        } else if std.text.eq_ignore_ascii_case(key, "include") && depth < 4 {
+            for pat in args {
+                for f in include_files(pat) { collect_aliases(f, mut out, depth + 1) }
+            }
+        }
+    }
+}
+
+fn is_sep(b: u8) -> bool { b == '=' || std.text.is_ascii_space(b) }
+
+/// Files an `Include` names: relative to ~/.ssh, `*` in the last part only.
+fn include_files(pat: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let p = lb.config.expand_tilde(pat)
+    if !p.starts_with("/") { p = std.path.join(std.path.join(lb.config.home_dir(), ".ssh"), p) }
+    let name = std.path.file_name(p) ?? ""
+    let .Some(star) = try_find(name, "*") else { return [p] }
+    let pre = name[..star].clone()
+    let post = name[star + 1..].clone()
+    let dir = std.path.parent(p) ?? "/"
+    let files: Vec<str> = []
+    // Sorted by name.
+    for e in std.sys.Fs.list(dir) ?? [] {
+        let n = e.name
+        if n.len() >= pre.len() + post.len() && n.starts_with(pre) && n.ends_with(post) {
+            files.push(std.path.join(dir, n))
+        }
+    }
+    files
+}
+
+/// How a host's OS was settled.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum OsSource { Local, Flag, Probed, Assumed }
+
+// Fields in the order of their names: Rust prints it through `json!`, which sorts them.
+@derive(Show, std.Json)
+pub struct NewHost {
+    pub name: str
+    pub os: lb.config.Os
+    pub os_source: OsSource
+    pub ssh: Option<str>
+}
+
+/// The starter config. Pure, so it is easy to test.
+pub fn render_config(hosts: Vec<NewHost>) -> str {
+    let s: str = """
+        # loadbearer config, written by `lb init`. Every key: docs/REFERENCE.md#config
+        # (or the commented example, examples/config.toml, in the loadbearer repo).
+
+        listen = "127.0.0.1:7878"      # keep it on loopback; set `token` if you expose it
+        # tools = ["cargo", "go", "python3", "node", "docker", "blender"]  # on PATH -> a tag (--requires cargo)
+
+        """
+    for h in hosts {
+        s.push("\n")
+        if h.ssh is .None {
+            s.push("# This machine: it runs the daemon, and jobs here run without ssh.\n")
+        } else if h.os_source == OsSource.Assumed {
+            s.push("# lb init could not ask this machine for its OS: set os = \"windows\" if it runs Windows.\n")
+        }
+        s.push("[[host]]\nname = ${toml_str(h.name)}\n")
+        if h.ssh is .Some(a) { s.push("ssh = ${toml_str(a)}\n") }
+        let note = match h.os {
+            .Windows => "                 # jobs run in Git Bash"
+            .Linux => ""
+        }
+        s.push("os = \"${h.os.name()}\"$note\n")
+        if h.ssh is .None { s.push("# reserve_cores = 1              # keep a core free for other work\n") }
+    }
+    s
+}
+
+/// The longest run of `c` in `s`.
+fn longest_run(s: str, c: u8) -> u64 {
+    let best: u64 = 0
+    let run: u64 = 0
+    for i in 0..s.len() {
+        run = if s.byte(i) == c { run + 1 } else { 0 }
+        if run > best { best = run }
+    }
+    best
+}
+
+/// `s` as a TOML value, quoted the way Rust's toml crate picks. `s` has no newline: aliases have no
+/// white space and names are tame.
+fn toml_str(s: str) -> str {
+    let control = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b < 32 && b != '\t') || b == 127 { control = true }
+    }
+    let escape = s.contains("\\")
+    let single = longest_run(s, '\'')
+    let double = longest_run(s, '"')
+    if !control {
+        if !escape && double == 0 { return "\"$s\"" }
+        if single == 0 { return "'$s'" }
+        if !escape && double <= 2 { return "\"\"\"$s\"\"\"" }
+        if single <= 2 { return "'''$s'''" }
+    }
+    let out: str = "\""
+    for c in s.chars() {
+        if c == '"' { out.push("\\\"") }
+        else if c == '\\' { out.push("\\\\") }
+        else if c == 8 { out.push("\\b") }
+        else if c == '\t' { out.push("\\t") }
+        else if c == 12 { out.push("\\f") }
+        else if c == '\r' { out.push("\\r") }
+        else if c < 32 || c == 127 {
+            out.push("\\u")
+            std.text.push_hex_u64_upper(mut out, c.to_u64(), 4)
+        }
+        else { std.text.push_scalar(mut out, c) }
+    }
+    out.push("\"")
+    out
+}
+
+/// Ask a machine for its OS over ssh. Works whatever its login shell is: cmd prints
+/// `Windows_NT ...`, PowerShell `%OS%` then `Windows_NT`, a Unix shell `%OS% :OS` then `Linux`.
+const OS_PROBE: str = r"echo %OS% $env:OS; uname -s"
+const OS_PROBE_NS: u64 = 15_000_000_000
+
+pub fn classify_os(stdout: str) -> Option<lb.config.Os> {
+    if stdout.contains("Windows_NT") { return .Some(lb.config.Os.Windows) }
+    if stdout.contains("Linux") { return .Some(lb.config.Os.Linux) }
+    .None
+}
+
+fn probe_cmd(alias: str) -> std.sys.Command {
+    let c = lb.util.cmd("ssh", [
+        "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", alias.clone(), OS_PROBE.clone(),
+    ])
+    c.stderr = .Null
+    c.timeout_ns = OS_PROBE_NS
+    c
+}
+
+/// Settle every host's OS, asking the machines in parallel.
+fn resolve_hosts(args: Vec<HostArg>) -> Vec<NewHost> needs { std.sys.Process } {
+    let cmds: Vec<std.sys.Command> = []
+    for a in args { if a.os is .None { cmds.push(probe_cmd(a.alias)) } }
+    let answers: Vec<std.sys.BytesOutput> = if cmds.is_empty() { [] } else {
+        // No ssh here: every OS stays unknown.
+        std.sys.run_capture_batch(cmds, cmds.len()) ?? []
+    }
+    let hosts: Vec<NewHost> = []
+    let next: u64 = 0
+    for a in args {
+        let os = lb.config.Os.Linux
+        let os_source = OsSource.Assumed
+        if a.os is .Some(o) {
+            os = o
+            os_source = .Flag
+        } else {
+            if next < answers.len() && !answers[next].timed_out {
+                let text = std.text.from_utf8_slice(answers[next].stdout) ?? ""
+                if classify_os(text) is .Some(o) {
+                    os = o
+                    os_source = .Probed
+                }
+            }
+            next += 1
+        }
+        hosts.push(NewHost { name: a.name.clone(), ssh: .Some(a.alias.clone()), os, os_source })
+    }
+    hosts
+}
+
+/// A whole number the way Rust parses one (a leading `+` is fine).
+fn parse_count(w: str) -> Option<u64> {
+    let digits = if w.starts_with("+") { w[1..].clone() } else { w.clone() }
+    if digits.is_empty() { return .None }
+    for i in 0..digits.len() { if !std.text.is_ascii_digit(digits.byte(i)) { return .None } }
+    let n: Option<u64> = try std.num.parse_u64(digits)
+    n
+}
+
+/// Parse the answer to the host prompt: numbers into `aliases`, or aliases.
+pub fn pick_aliases(answer: str, aliases: Vec<str>) -> Vec<HostArg> fails { lb.Fail } {
+    let out: Vec<HostArg> = []
+    for w in answer.replace(",", " ").replace("\t", " ").split(" ") {
+        if w.is_empty() { continue }
+        let word = w.clone()
+        if parse_count(w) is .Some(i) {
+            if i < 1 || i > aliases.len() { fail lb.Fail.new("$i is not on the list") }
+            word = aliases[i - 1].clone()
+        }
+        let h = parse_host_arg(word)?
+        let known = false
+        for o in out { if o.name == h.name { known = true } }
+        if !known { out.push(h) }
+    }
+    out
+}
+
+/// One line from stdin, without its end; `.None` at the end of input. `ahead` keeps what was read
+/// past the line.
+fn read_line(mut ahead: std.bytes.Bytes) -> Option<str> needs { std.sys.Stdio } {
+    loop {
+        let bytes = ahead.view_of()
+        for i in 0..bytes.len() {
+            if bytes[i] == '\n' {
+                let rest = std.bytes.Bytes.from_vec(bytes[i + 1..].to_vec())
+                let text: Option<str> = try { .Some(std.text.from_utf8_slice(bytes[..i])?) } catch { std.Malformed { .. } => .None }
+                ahead = rest
+                return text
+            }
+        }
+        if (std.sys.Stdio.read_in(mut ahead) ?? 0) == 0 {
+            if ahead.is_empty() { return .None }
+            let text: Option<str> = try { .Some(ahead.to_str()?) } catch { std.Malformed { .. } => .None }
+            ahead.clear()
+            return text
+        }
+    }
+}
+
+fn prompt_hosts() -> Vec<HostArg> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let aliases = ssh_aliases(std.path.join(lb.config.home_dir(), ".ssh/config"))
+    if aliases.is_empty() {
+        lb.util.println("No hosts in ~/.ssh/config. Add machines later with `lb init --force --host NAME=ALIAS`, or edit the config.")
+        return []
+    }
+    lb.util.println("Machines in ~/.ssh/config:")
+    for i in 0..aliases.len() {
+        let n: str = ""
+        std.text.push_u64_pad_start(mut n, i + 1, 2, std.text.Char(' '))
+        lb.util.println("  $n) ${aliases[i]}")
+    }
+    let ahead = std.bytes.Bytes.new()
+    loop {
+        lb.util.print("Which should run jobs? Numbers or names, space-separated; Enter for none: ")
+        let .Some(line) = read_line(mut ahead) else { return [] }
+        try { return pick_aliases(line.trim(), aliases)? } catch { e => lb.util.println(e.msg) }
+    }
+}
+
+/// `ExecStart` argument quoting: `%` and `$` are systemd specifiers.
+pub fn systemd_quote(s: str) -> str {
+    let plain = !s.is_empty()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(std.text.is_ascii_alnum(b) || (b < 128 && "/._+-:@,".contains(std.text.from_scalar(b.to_u32())))) { plain = false }
+    }
+    if plain { return s.clone() }
+    let q = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("%", "%%").replace("$", "$$$$")
+    "\"$q\""
+}
+
+/// The unit, with `ExecStart` pointing at this `lb` (and `--config` when the config is not at the
+/// default path).
+pub fn render_unit(exe: str, config_path: Option<str>) -> str {
+    let exec = "ExecStart=${systemd_quote(exe)} serve"
+    if config_path is .Some(c) { exec.push(" --config ${systemd_quote(c)}") }
+    let out: str = "# systemd user unit for the loadbearer daemon, written by `lb init`.\n# Rerun `lb init --keep-config` after moving the lb binary.\n"
+    let head = true
+    for line in std.text.lines(UNIT_TEMPLATE) {
+        if head && line.starts_with("#") { continue }
+        head = false
+        if line.starts_with("ExecStart=") { out.push(exec) } else { out.push(line) }
+        out.push("\n")
+    }
+    out
+}
+
+fn systemctl(args: Vec<str>) needs { std.sys.Process } fails { lb.cli.Fail } {
+    let all: Vec<str> = ["--user"]
+    for a in args { all.push(a.clone()) }
+    let out = try { std.sys.Process.run_status(lb.util.cmd("systemctl", all))? } catch {
+        e => fail failed("cannot run systemctl: ${lb.util.io_text(e)}")
+    }
+    if !lb.util.ok(out) {
+        fail failed("systemctl --user ${std.text.join(args, " ")} failed: ${out.stderr.trim()}")
+    }
+}
+
+fn failed(move msg: str) -> lb.cli.Fail { lb.cli.Fail.new(lb.cli.exit.FAILED, msg) }
+
+/// A systemd user manager we can talk to (not on macOS, or WSL without systemd).
+fn systemd_available() -> bool needs { std.sys.Process } {
+    std.os.target() is .Linux && (try systemctl(["show-environment"])).is_ok()
+}
+
+fn user_name() -> str needs { std.sys.Env } { std.sys.Env.var("USER") ?? std.sys.Env.var("LOGNAME") ?? "$$USER" }
+
+/// Whether systemd keeps this user's services running after logout.
+fn linger_on() -> Option<bool> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let user = user_name()
+    let out = try std.sys.Process.run_status(
+        lb.util.cmd("loginctl", ["show-user", user.clone(), "--property=Linger", "--value"]))
+    if out is .Ok(o) && lb.util.ok(o) { return .Some(o.stdout.trim() == "yes") }
+    let dir = "/var/lib/systemd/linger"
+    if !lb.util.is_dir(dir) { return .None }
+    .Some(lb.util.exists(std.path.join(dir, user)))
+}
+
+// Fields in the order of their names, like [[NewHost]].
+@derive(Show, std.Json)
+pub struct ServiceReport {
+    /// A changed unit file kept here before it was replaced.
+    @std.Json(omit_empty) pub backup: Option<str> = .None
+    pub exec_start: str
+    pub linger: Option<bool> = .None
+    pub restarted: bool = false
+    pub running: bool = false
+    pub unit: str
+    /// The unit file was new or changed.
+    pub unit_changed: bool = false
+}
+
+/// Whether two paths are the same by their parts, as Rust compares them.
+fn same_path(a: str, b: str) -> bool { lb.util.clean_path(a) == lb.util.clean_path(b) }
+
+/// `p` from the root, links left alone.
+fn absolute(p: str) -> str needs { std.sys.Fs } {
+    if p.starts_with("/") { return lb.util.clean_path(p) }
+    let cwd = std.path.resolve(".") ?? return p.clone()
+    lb.util.clean_path(std.path.join(cwd, p))
+}
+
+fn install_service(ctx: lb.cli.Ctx, config_changed: bool, mut warnings: Vec<str>) -> ServiceReport
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { lb.cli.Fail } {
+    let exe = try { std.sys.Fs.resolve(std.sys.Process.self_path()?)? } catch {
+        e => fail failed("cannot find the lb binary's path: ${lb.util.io_text(e)}")
+    }
+    let custom: Option<str> = if same_path(ctx.config_path, lb.config.default_config_path()) { .None } else { .Some(absolute(ctx.config_path)) }
+    let text = render_unit(exe, custom)
+    let unit = lb.doctor.unit_path()
+    let exec_start: str = ""
+    for l in std.text.lines(text) { if l.starts_with("ExecStart=") { exec_start = l["ExecStart=".len()..].clone() } }
+    let r = ServiceReport { unit: unit.clone(), exec_start }
+    let old = lb.util.read_opt(unit)
+    if old != .Some(text.clone()) {
+        let dir = std.path.parent(unit) ?? "/"
+        try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail failed("cannot create $dir: ${lb.util.io_text(e)}") }
+        if old is .Some(_) {
+            let bak = std.path.with_extension(unit, "service.bak") ?? "$unit.bak"
+            try { let _ = std.sys.Fs.copy_file(unit, bak)? } catch { e => fail failed("cannot back up $unit: ${lb.util.io_text(e)}") }
+            r.backup = .Some(bak)
+        }
+        try { lb.util.write_file(unit, text, 0o666)? } catch { e => fail failed("cannot write $unit: ${lb.util.io_text(e)}") }
+        r.unit_changed = true
+    }
+    systemctl(["daemon-reload"])?
+    systemctl(["enable", UNIT_NAME.clone()])?
+    let active = is_active()
+    if active && (r.unit_changed || config_changed) {
+        systemctl(["restart", UNIT_NAME.clone()])?
+        r.restarted = true
+    } else if !active {
+        systemctl(["start", UNIT_NAME.clone()])?
+    }
+    r.running = is_active()
+    if !r.running {
+        warnings.push("$UNIT_NAME.service is not running. See why: journalctl --user -u $UNIT_NAME -n 30")
+    }
+    r.linger = linger_on()
+    if r.linger == .Some(false) {
+        warnings.push("linger is off, so the daemon stops when you log out. Fix: loginctl enable-linger ${user_name()}")
+    }
+    r
+}
+
+fn is_active() -> bool needs { std.sys.Process } { (try systemctl(["is-active", "--quiet", UNIT_NAME.clone()])).is_ok() }
+
+const SECOND: u64 = 1_000_000_000
+
+/// Give a just-started daemon time to answer and probe its hosts, so the checks that follow show
+/// real host states.
+fn wait_for_daemon(ctx: lb.cli.Ctx, cfg: lb.config.Config) needs { std.sys.Host } {
+    let c = try { ctx.client()? } catch { lb.cli.Fail { .. } => return }
+    let up = std.sys.Clock.now() + 10 * SECOND
+    while (try c.health()).is_err() {
+        if std.sys.Clock.now() > up { return }
+        std.sys.Clock.sleep(std.time.millis(300))
+    }
+    // The timeout is capped first: adding to a huge one would trap.
+    let wait = std.num.clamp(std.num.min(cfg.probe_timeout_secs, 30) + 5, 5, 30)
+    let probed = std.sys.Clock.now() + wait * SECOND
+    while std.sys.Clock.now() < probed {
+        let got: Option<Vec<lb.api.HostInfo>> = try c.hosts()
+        let .Some(hosts) = got else { return }
+        let all = true
+        for h in hosts { if !h.colab && h.status == lb.api.HostStatus.Unknown { all = false } }
+        if all { return }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+}
+
+// Fields in the order of their names, like [[NewHost]].
+@derive(std.Json)
+priv struct InitOut {
+    config: str
+    config_written: bool
+    doctor: lb.doctor.Checks
+    hosts: Vec<NewHost>
+    service: Option<ServiceReport>
+    warnings: Vec<str>
+}
+
+/// The hosts for a new config: this machine, then the picked ones.
+fn choose_hosts(ctx: lb.cli.Ctx, a: lb.cli.InitArgs) -> Vec<NewHost>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { lb.cli.Fail } {
+    let picked = a.host.clone()
+    if a.host.is_empty() && !a.yes && !ctx.json && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) {
+        picked = prompt_hosts()
+    }
+    let hosts: Vec<NewHost> = []
+    let seen: Set<str> = Set.new()
+    if !a.no_local {
+        let name = if a.local_name is .Some(n) { n.clone() } else { local_hostname() }
+        if !lb.config.is_safe_name(name) {
+            fail lb.cli.Fail.new(lb.cli.exit.USAGE, "--local-name ${lb.debug_str(name)} must use only [A-Za-z0-9_.-]")
+        }
+        let _ = seen.insert(name.clone())
+        hosts.push(NewHost { name, ssh: .None, os: lb.config.Os.Linux, os_source: OsSource.Local })
+    }
+    for h in picked {
+        if !seen.insert(h.name.clone()) {
+            fail lb.cli.Fail.new(lb.cli.exit.USAGE,
+                "two hosts are called ${lb.debug_str(h.name)}; rename one (--host NAME=ALIAS, or --local-name NAME)")
+        }
+    }
+    if !picked.is_empty() && !ctx.json { lb.util.println("Asking each machine for its OS over ssh...") }
+    for h in resolve_hosts(picked) { hosts.push(h.clone()) }
+    hosts
+}
+
+fn write_config(path: str, hosts: Vec<NewHost>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { lb.cli.Fail } {
+    let text = render_config(hosts)
+    try { let _ = lb.config.parse_at(text, path)? } catch {
+        e => fail lb.cli.Fail.new(lb.cli.exit.USAGE, "generated config is invalid: $e")
+    }
+    try { lb.util.make_parent(path)? } catch {
+        e => fail failed("cannot create ${std.path.parent(path) ?? ""}: ${lb.util.io_text(e)}")
+    }
+    try { lb.colab.write_private(path, text, 0o600)? } catch { e => fail failed("$e") }
+}
+
+pub fn run(ctx: lb.cli.Ctx, a: lb.cli.InitArgs) -> i32 needs { std.sys.Host } fails { lb.cli.Fail } {
+    let path = ctx.config_path.clone()
+    let exists = lb.util.exists(path)
+    if exists && !a.force && !a.keep_config {
+        fail lb.cli.Fail.new(lb.cli.exit.CONFIG,
+            "$path already exists.\nFix: pass --keep-config to keep it and only set up the service, or --force to replace it.")
+    }
+    let warnings: Vec<str> = []
+    let hosts: Vec<NewHost> = []
+    let write = !(exists && a.keep_config)
+    if write {
+        hosts = choose_hosts(ctx, a)?
+        for h in hosts {
+            if h.os_source == OsSource.Assumed {
+                warnings.push("could not reach ${h.name} over ssh to ask its OS; assumed linux. Check: ssh ${h.ssh.clone() ?? ""}")
+            }
+        }
+        write_config(path, hosts)?
+    }
+    let cfg = ctx.load_config()? ?? lb.config.Config {}
+
+    let service: Option<ServiceReport> = .None
+    if !a.no_service {
+        if systemd_available() {
+            service = .Some(install_service(ctx, write, mut warnings)?)
+        } else {
+            let cfg_arg = if same_path(path, lb.config.default_config_path()) { "" } else { " --config $path" }
+            warnings.push("systemd user services are not available here, so nothing was installed. Start the daemon yourself and keep it running: lb serve$cfg_arg  (e.g. in tmux, or under launchd on macOS)")
+        }
+    }
+    // With --url the checks go to some other daemon: don't wait on it.
+    if service is .Some(s) && s.running && ctx.url is .None { wait_for_daemon(ctx, cfg) }
+    let checks = lb.doctor.checks(ctx)
+
+    if ctx.json {
+        lb.cli.print_json(InitOut {
+            config: path
+            config_written: write
+            doctor: lb.doctor.Checks { ok: lb.doctor.all_ok(checks), checks }
+            hosts
+            service
+            warnings
+        })
+        return lb.cli.exit.OK
+    }
+    if write {
+        lb.util.println("Wrote $path with ${hosts.len()} hosts:")
+        for h in hosts {
+            let how = if h.ssh is .Some(alias) {
+                let note = match h.os_source {
+                    .Probed => " (asked it)"
+                    .Assumed => " (assumed)"
+                    _ => ""
+                }
+                "ssh $alias, ${h.os.name()}$note"
+            } else {
+                "this machine"
+            }
+            let name: str = ""
+            std.text.push_pad_end(mut name, h.name, 12, std.text.Char(' '))
+            lb.util.println("  $name $how")
+        }
+    } else {
+        lb.util.println("Kept $path.")
+    }
+    if service is .Some(s) {
+        if s.unit_changed { lb.util.println("Installed ${s.unit} (ExecStart=${s.exec_start})") }
+        if s.backup is .Some(b) { lb.util.println("  the old unit is saved as $b") }
+        if s.running { lb.util.println("$UNIT_NAME.service is ${if s.restarted { "restarted" } else { "running" }}.") }
+    }
+    for w in warnings { lb.util.println("warning: $w") }
+    lb.util.println("\nChecks (lb doctor):")
+    lb.doctor.print_text(checks)
+    lb.util.println("\nNext: lb hosts, then lb run --here -- 'cargo test'. Edit $path to add machines or tags.")
+    lb.cli.exit.OK
+}

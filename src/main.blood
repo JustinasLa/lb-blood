@@ -1,13 +1,26 @@
+/// `lb`: everything starts here. See cli.blood.
 namespace lb
 
-/// Until the command line is here, `lb CONFIG` runs the daemon.
+/// Print help, the version or a usage error where clap would, with its exit status.
+fn stop(s: lb.clap.Stop) -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let tty = std.sys.Stdio.is_tty(if s.err { 2 } else { 1 })
+    let text = if lb.clap.colour(tty) { s.text.clone() } else { lb.clap.plain(s.text) }
+    if s.err { std.sys.Stdio.write_err_bytes_no_sigpipe(text) ?? () } else { std.sys.Stdio.write_out_no_sigpipe(text) ?? () }
+    if s.err { 2 } else { 0 }
+}
+
 pub fn main() -> u8 {
-    let (least, colour) = provide { std.sys.Host } { lb.log.from_env() }
-    provide { std.sys.Host, std.tasks.PoolTasks, lb.log.Out(least, colour), lb.secretstore.Sys, lb.server.Sock } {
-        let path = std.sys.Env.arg(0) ?? return 2
-        try {
-            lb.server.serve(lb.config.load(path)?)?
-            0
-        } catch { e => { std.sys.Stdio.eprintln("Error: $e"); 1 } }
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks, lb.secretstore.Sys, lb.server.Sock } {
+        let root = lb.args.table()
+        let args: Vec<str> = []
+        let utf8 = true
+        for a in std.os.args_bytes() {
+            args.push(std.text.from_utf8_lossy(a.view_of()))
+            if (try std.bytes.to_str(a.view_of())) is .Err(_) { utf8 = false }
+        }
+        let m = try { lb.clap.parse(root, args)? } catch { s => return stop(s) }
+        // ponytail: clap takes any bytes for a path; std's file functions here want text anyway.
+        if !utf8 { return stop(lb.clap.not_utf8(root, m.path)) }
+        (lb.cli.run_cli(m) & 255).to_u8()
     }
 }

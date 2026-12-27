@@ -218,10 +218,6 @@ pub fn is_safe_name(s: str) -> bool {
 
 pub fn Config.snapshot_max_kb(c: Config) -> u64 { gb_to_kb(c.snapshot_max_gb) }
 
-pub fn parse(text: str) -> Config needs { std.sys.Env, std.sys.Fs } fails { lb.Fail } {
-    parse_at(text, default_config_path())?
-}
-
 /// Parse a config that lives at `path` (relative paths depend on it).
 pub fn parse_at(text: str, path: str) -> Config needs { std.sys.Env, std.sys.Fs } fails { lb.Fail } {
     let cfg = try {

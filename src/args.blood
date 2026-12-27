@@ -1,0 +1,411 @@
+/// Every command, option and help text of `lb`, and how the values of options are read.
+namespace lb.args
+
+fn flag(long: str, help: str) -> lb.clap.Arg {
+    lb.clap.Arg { id: long.replace("-", "_"), long: long.clone(), help: help.clone(), grouped: true }
+}
+
+fn opt(long: str, val: str, kind: lb.clap.Kind, help: str) -> lb.clap.Arg {
+    lb.clap.Arg { val: val.clone(), kind, ..flag(long, help) }
+}
+
+fn pos(id: str, val: str, help: str) -> lb.clap.Arg {
+    lb.clap.Arg { id: id.clone(), val: val.clone(), help: help.clone(), kind: .Str, must: true }
+}
+
+fn command(name: str, about: str, after: str, move args: Vec<lb.clap.Arg>) -> lb.clap.Cmd {
+    lb.clap.Cmd { name: name.clone(), about: about.clone(), after: "Examples:\n$after", args }
+}
+
+/// The command and its arguments, up to the end of the line.
+fn trailing(help: str) -> lb.clap.Arg { lb.clap.Arg { multi: true, rest: true, ..pos("cmd", "CMD", help) } }
+
+fn quiet() -> lb.clap.Arg { lb.clap.Arg { short: "q", grouped: false, ..flag("quiet", "Don't stream job output") } }
+
+/// The options `run`, `batch`, `shard` and `each` share.
+fn job_opts() -> Vec<lb.clap.Arg> {
+    [
+        lb.clap.Arg {
+            multi: true, split: true,
+            ..opt("requires", "TAG", .Str, "Host tag the job needs (repeatable or comma-separated). OS and host names are tags, and so are tools found on the host's PATH (e.g. cargo, python3, docker)")
+        },
+        opt("cpus", "N", .U32, "Slots each job needs (the job sees the number in LB_CPUS)"),
+        opt("gpus", "N", .Gpus, "GPUs each job needs: N whole ones to itself, or a share of one below 1 (e.g. 0.5) that other shared jobs may use too. Sets LB_GPUS and CUDA_VISIBLE_DEVICES (NVIDIA) or ROCR_VISIBLE_DEVICES (AMD)"),
+        opt("mem", "SIZE", .Size, "RAM each job needs free on its host (e.g. 512M, 4G)"),
+        opt("gpu-mem", "SIZE", .Size, "GPU memory each job needs (e.g. 10G). With whole --gpus: only GPUs that big. Alone or with a share: shares a GPU that has this much free"),
+        opt("timeout", "DURATION", .Duration, "Kill a job after it has run this long (e.g. 90, 90s, 10m, 2h)"),
+        opt("queue-timeout", "DURATION", .Duration, "Fail a job if no host has taken it after this long"),
+        opt("repo", "URL", .Str, "Git repository to check out into the job's directory"),
+        lb.clap.Arg {
+            conflicts: ["repo"],
+            ..flag("here", "Send this git working tree (with uncommitted and untracked files) and run in it")
+        },
+        lb.clap.Arg {
+            multi: true,
+            ..opt("out", "GLOB", .Str, "Copy files matching GLOB (from where the job started) back when it ends (repeatable)")
+        },
+        lb.clap.Arg {
+            need: "out",
+            ..opt("out-dir", "DIR", .Path, "Where --out files go [default: .]. batch/shard/each use a subdir per job")
+        },
+        lb.clap.Arg { need: "repo", ..opt("rev", "REV", .Str, "Branch, tag or commit to check out (with --repo)") },
+        opt("cache-key", "NAME", .Str, "Share LB_CACHE (a dir kept between jobs) under this name [default: per --repo]"),
+        lb.clap.Arg { multi: true, ..opt("env", "K=V", .Env, "Environment variable for the job (repeatable)") },
+        lb.clap.Arg {
+            multi: true,
+            ..opt("secret", "NAME[=V]", .Secret, "Environment variable the daemon never saves or shows (repeatable). NAME alone takes the value from your environment")
+        },
+        opt("name", "NAME", .Str, "Job name shown in listings"),
+        opt("retries", "N", .U32, "Reruns after a lost connection [default: config max_retries]. A daemon restart that finds the job gone reruns it without using one, up to 3 times"),
+        lb.clap.Arg {
+            choices: ["low", "normal", "high"],
+            ..opt("priority", "LEVEL", .Choice, "Queue priority: higher-priority jobs start first [default: normal]")
+        },
+    ]
+}
+
+fn with_job_opts(move more: Vec<lb.clap.Arg>) -> Vec<lb.clap.Arg> {
+    let v = job_opts()
+    v.append_move(more)
+    v
+}
+
+fn single(move a: lb.clap.Arg) -> lb.clap.Arg { lb.clap.Arg { grouped: false, ..a } }
+
+fn colab_name(help: str) -> lb.clap.Arg { lb.clap.Arg { def: "colab", ..opt("name", "NAME", .Str, help) } }
+
+fn colab() -> lb.clap.Cmd {
+    lb.clap.Cmd {
+        subs: [
+            command("setup", "Make keys, allow the tunnel in authorized_keys, add the host to the config, write the notebook",
+r"  lb colab setup
+  lb colab setup --name colab2
+  lb colab setup --connect box.example.com:22", [
+                colab_name("Host name in lb (also the tag jobs use: --requires NAME)"),
+                opt("port", "PORT", .U16, "Loopback port the runtime's tunnel lands on [default: next free from 22001]"),
+                opt("connect", "HOST[:PORT]", .Str, "HOST[:PORT] where Colab reaches this machine's sshd [default: its public IPv4, port 22]"),
+                opt("user", "USER", .Str, "Login on this machine for the tunnel [default: $$USER]"),
+                lb.clap.Arg {
+                    def: "~/.ssh/authorized_keys",
+                    ..opt("authorized-keys", "PATH", .Str, "authorized_keys file to allow the tunnel key in")
+                },
+            ]),
+            command("secret", "Print the LB_COLAB secret to paste into Colab Secrets (holds private keys)", r"  lb colab secret", []),
+            command("notebook", "Write the Colab notebook that lends a runtime to lb",
+r"  lb colab notebook -o loadbearer-colab.ipynb
+  lb colab notebook --name colab2 -o colab2.ipynb", [
+                single(colab_name("Host name the notebook connects as")),
+                single(lb.clap.Arg {
+                    short: "o", def: "loadbearer-colab.ipynb", ..opt("output", "OUTPUT", .Path, "Output file")
+                }),
+            ]),
+        ],
+        ..command("colab", "Lend Google Colab runtimes (GPU or CPU) to lb as hosts",
+r"  lb colab setup
+  lb colab secret
+  lb colab notebook -o loadbearer-colab.ipynb", [])
+    }
+}
+
+/// The table before [[lb.clap.build]].
+fn raw_table() -> lb.clap.Cmd {
+    lb.clap.Cmd {
+        name: "lb",
+        about: "loadbearer: run CI jobs and simulations across your machines over SSH, split by capacity",
+        after: r"Examples:
+  lb run -- 'cargo test'                       run one job, stream output, pass its exit code through
+  lb each -- 'uname -a'                        run once on every online machine
+  lb shard --auto -- './sim --part $LB_SHARD'  split a simulation over all free slots
+
+Agents: run `lb guide` for the full cheat sheet (recipes, exit codes, JSON shapes).",
+        args: [
+            flag("json", "Print machine-readable JSON on stdout"),
+            lb.clap.Arg {
+                env: "LB_CONFIG", ..opt("config", "PATH", .Path, "Config file [default: ~/.config/loadbearer/config.toml]")
+            },
+            lb.clap.Arg { env: "LB_URL", ..opt("url", "URL", .Str, "Daemon URL [default: from the config's `listen`]") },
+            lb.clap.Arg {
+                env: "LB_TOKEN", hide_env: true, ..opt("token", "TOKEN", .Str, "Bearer token [default: from the config]")
+            },
+        ],
+        subs: [
+            command("init", "First-run setup: write a config, install and start the daemon's systemd user service, run the checks",
+r"  lb init                                   # asks which ~/.ssh/config machines to add
+  lb init --yes --host pc=my-desktop --host laptop=my-laptop:windows
+  lb init --keep-config                     # only (re)install and start the service
+
+Each --host is [NAME=]ALIAS[:linux|:windows]. Without :OS, lb asks the machine over ssh.
+Exits 0 once the config and service are in place; the checks after it are a report.", [
+                lb.clap.Arg {
+                    multi: true,
+                    ..opt("host", "[NAME=]ALIAS[:OS]", .Host, "Add a machine by its ~/.ssh/config alias: [NAME=]ALIAS[:linux|:windows] (repeatable)")
+                },
+                opt("local-name", "NAME", .Str, "Name for this machine in lb [default: its hostname]"),
+                lb.clap.Arg {
+                    conflicts: ["local_name"],
+                    ..flag("no-local", "Leave this machine out of the hosts (it then only runs the daemon)")
+                },
+                lb.clap.Arg {
+                    short: "y", ..flag("yes", "Don't ask anything: add only this machine and the --host machines")
+                },
+                flag("force", "Replace an existing config"),
+                lb.clap.Arg {
+                    conflicts: ["force", "host", "local_name", "no_local"],
+                    ..flag("keep-config", "Keep an existing config; only install and start the service")
+                },
+                flag("no-service", "Don't install or start the systemd user service"),
+            ]),
+            command("serve", "Run the coordinator daemon (normally via systemd: loadbearer.service)",
+r"  lb serve
+  RUST_LOG=debug lb serve --config ./config.toml", []),
+            command("restart", "Restart the daemon, keeping running jobs; report which ones it picked back up",
+r"  lb restart
+  lb restart --json
+
+Under the systemd user service (`lb init`) it runs `systemctl --user restart loadbearer`,
+which keeps running jobs and the --secret values of queued ones, waits for the new daemon
+and lists the running jobs it couldn't pick back up. A unit from an older lb is refused
+(exit 78: run `lb init --keep-config`). A daemon run another way (`lb serve` in a
+terminal) isn't touched: it says what to do and exits 1.", []),
+            command("run", "Run one job and stream its output; exits with the job's exit code",
+r"  lb run -- 'cargo test --release'
+  lb run --here -- 'cargo test'          # your working tree, uncommitted changes included
+  lb run --repo https://github.com/me/app.git --rev main --requires cargo --timeout 30m -- 'cargo test'
+  lb run --detach --name nightly -- './bench.sh'", with_job_opts([
+                single(flag("detach", "Print the job id and return without waiting")),
+                trailing("The command (one quoted string is best)"),
+            ])),
+            command("batch", "Run every line of a file (or - for stdin) as a job; wait and summarise",
+r"  lb batch jobs.txt
+  printf 'make lint\nmake test\n' | lb batch -
+  lb batch --json -q --requires linux jobs.txt", with_job_opts([
+                quiet(),
+                lb.clap.Arg {
+                    kind: .Path,
+                    ..pos("file", "FILE", "File with one command per line ('-' for stdin). Blank lines and # comments are skipped")
+                },
+            ])),
+            command("shard", "Run N copies of a command with LB_SHARD=0..N-1 and LB_SHARDS=N",
+r"  lb shard -n 8 -- './sim --part $LB_SHARD --of $LB_SHARDS'
+  lb shard --auto -- 'echo $LB_HOST $(uname -s); sleep 5'
+  lb shard -n 40 --timeout 2h -q --json -- 'python sim.py --seed $LB_SHARD'", with_job_opts([
+                single(lb.clap.Arg {
+                    short: "n", unless: "auto", conflicts: ["auto"], ..opt("shards", "SHARDS", .U32, "Number of shards")
+                }),
+                single(flag("auto", "Use as many shards as there are free slots right now")),
+                quiet(),
+                trailing(""),
+            ])),
+            command("each", "Run a command once on every online, enabled machine",
+r"  lb each -- 'uname -a'
+  lb each --requires windows -- 'systeminfo | head -5'
+  lb each --json -- 'df -h ~'", with_job_opts([quiet(), trailing("")])),
+            command("status", "List recent jobs, or show one job",
+r"  lb status
+  lb status --all
+  lb status 1a2b3c4d --json", [
+                flag("all", "Show all kept jobs, not just the last 30"),
+                lb.clap.Arg { grouped: true, must: false, ..pos("id", "ID", "Show one job in detail") },
+            ]),
+            command("hosts", "Show machines: status, cores, free slots, load",
+r"  lb hosts
+  lb hosts --json", []),
+            command("fetch", "Copy a job's --out files here (for jobs started with --detach); waits for the job",
+r"  lb fetch 1a2b3c4d
+  lb fetch 1a2b3c4d --out-dir results", [
+                lb.clap.Arg { grouped: true, ..pos("id", "ID", "") },
+                lb.clap.Arg { def: ".", ..opt("out-dir", "DIR", .Path, "Where the files go") },
+            ]),
+            command("logs", "Print a job's output; -f follows it until the job ends",
+r"  lb logs 1a2b3c4d
+  lb logs 1a2b3c4d -f", [
+                lb.clap.Arg { grouped: true, ..pos("id", "ID", "") },
+                lb.clap.Arg { short: "f", ..flag("follow", "Keep printing until the job ends") },
+            ]),
+            command("cancel", "Cancel jobs: queued jobs are dropped, running ones killed (whole process tree)",
+r"  lb cancel 1a2b3c4d
+  lb cancel 1a2b3c4d 5e6f7a8b", [lb.clap.Arg { multi: true, ..pos("ids", "JOB_ID", "") }]),
+            command("drain", "Stop giving new jobs to a host (running jobs finish). It stays drained across daemon restarts until `lb enable`",
+                r"  lb drain laptop", [pos("host", "HOST", "")]),
+            command("enable", "Give a drained host jobs again", r"  lb enable laptop", [pos("host", "HOST", "")]),
+            lb.clap.Cmd {
+                alias: "agent-help",
+                ..command("guide", "Print the agent cheat sheet (Markdown)",
+r"  lb guide
+  lb agent-help", [])
+            },
+            command("doctor", "Check config, daemon, hosts, PATH and agent setup; print exact fixes",
+r"  lb doctor
+  lb doctor --json", []),
+            command("setup-agents", "Install the loadbearer skill and instructions for AI agents (idempotent)",
+r"  lb setup-agents
+  lb setup-agents --target claude --target codex
+  lb setup-agents --dry-run --json", [
+                lb.clap.Arg {
+                    multi: true,
+                    ..opt("target", "NAME", .Str, "Only these targets (repeatable). Default: every target found on this machine")
+                },
+                flag("dry-run", "Show what would change without writing"),
+                flag("list", "List the known targets and exit"),
+            ]),
+            colab(),
+            command("completions", "Print a shell completion script to stdout",
+r"  lb completions bash > ~/.local/share/bash-completion/completions/lb
+  lb completions zsh > ~/.zfunc/_lb
+  lb completions fish > ~/.config/fish/completions/lb.fish", [
+                lb.clap.Arg {
+                    kind: .Choice, choices: ["bash", "elvish", "fish", "powershell", "zsh"], ..pos("shell", "SHELL", "")
+                },
+            ]),
+            lb.clap.Cmd {
+                hide: true,
+                ..command("man", "Print the lb(1) man page (roff), or write it and one page per subcommand to a dir",
+r"  lb man | man -l -
+  lb man --dir ~/.local/share/man/man1", [
+                    single(opt("dir", "DIR", .Path, "Write lb.1 and lb-<command>.1 here (created if missing) instead of printing lb.1")),
+                ])
+            },
+        ],
+    }
+}
+
+/// The finished command table.
+pub fn table() -> lb.clap.Cmd { lb.clap.build(raw_table(), true) }
+
+// ---- Values ----
+
+/// What is wrong with `v` as a value of `a`, if anything.
+pub fn check(a: lb.clap.Arg, v: str) -> Option<str> needs { std.sys.Env } {
+    let r: Result<(), lb.Fail> = match a.kind {
+        .Path => if v.is_empty() { .Err(lb.Fail.new("")) } else { .Ok(()) }
+        .Choice => if a.choices.contains(v) { .Ok(()) } else { .Err(lb.Fail.new("")) }
+        .U32 => try { let _ = parse_int(v, 4294967295)? }
+        .U16 => try { let _ = parse_int(v, 65535)? }
+        .Host => try { let _ = lb.init.parse_host_arg(v)? }
+        .Gpus => try { let _ = parse_gpus(v)? }
+        .Size => try { let _ = parse_size(v)? }
+        .Duration => try { let _ = parse_duration(v)? }
+        .Env => try { let _ = parse_env(v)? }
+        .Secret => try { let _ = parse_secret(v)? }
+        _ => .Ok(())
+    }
+    if r is .Err(e) { .Some(e.msg.clone()) } else { .None }
+}
+
+/// The digits of `s` as Rust's `parse::<i64>` reads them, then checked against `0..=max`.
+pub fn parse_int(s: str, max: u64) -> u64 fails { lb.Fail } {
+    if s.is_empty() { fail lb.Fail.new("cannot parse integer from empty string") }
+    let neg = s.byte(0) == '-'
+    let at = if neg || s.byte(0) == '+' { 1 } else { 0 }
+    if at == s.len() { fail lb.Fail.new("invalid digit found in string") }
+    let limit: u64 = if neg { 9223372036854775808 } else { 9223372036854775807 }
+    let n: u64 = 0
+    for i in at..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { fail lb.Fail.new("invalid digit found in string") }
+        let d = (c - '0').to_u64()
+        if n > (limit - d) / 10 {
+            fail lb.Fail.new("number too ${if neg { "small" } else { "large" }} to fit in target type")
+        }
+        n = n * 10 + d
+    }
+    if (neg && n > 0) || n > max { fail lb.Fail.new("${if neg { "-" } else { "" }}$n is not in 0..=$max") }
+    n
+}
+
+/// Where the digits that start at `at` end.
+fn digits_end(s: str, at: u64) -> u64 { s.skip_bytes(at, |b: u8| -> bool { b >= '0' && b <= '9' }) }
+
+/// A number as Rust's `parse::<f64>` reads it (`1`, `.5`, `2.`, `1e3`), but not `inf` or `nan`.
+fn parse_float(s: str) -> Option<f64> {
+    let neg = s.starts_with("-")
+    let at = if neg || s.starts_with("+") { 1 } else { 0 }
+    let int_end = digits_end(s, at)
+    let frac_end = int_end
+    let frac = ""
+    if int_end < s.len() && s.byte(int_end) == '.' {
+        frac_end = digits_end(s, int_end + 1)
+        frac = s[int_end + 1..frac_end].clone()
+    }
+    if int_end == at && frac.is_empty() { return .None }
+    let exp = "0"
+    if frac_end < s.len() {
+        if s.byte(frac_end) != 'e' && s.byte(frac_end) != 'E' { return .None }
+        let from = frac_end + 1
+        if from < s.len() && (s.byte(from) == '-' || s.byte(from) == '+') { from += 1 }
+        if from == s.len() || digits_end(s, from) != s.len() { return .None }
+        exp = s[frac_end + 1..].clone()
+    }
+    let sign = if neg { "-" } else { "" }
+    let x: Option<f64> = try std.num.parse_f64("${sign}0${s[at..int_end]}.${frac}0e$exp")
+    if x is .Some(v) && v.is_finite() { x } else { .None }
+}
+
+/// Seconds: `90`, `90s`, `10m`, `2h`, `1d`.
+pub fn parse_duration(s: str) -> u64 fails { lb.Fail } {
+    let s = s.trim()
+    let bad = "${lb.debug_str(s)} is not a duration like 90, 90s, 10m, 2h"
+    if s.is_empty() { fail lb.Fail.new(bad) }
+    let mult: u64 = match s.byte(s.len() - 1) { 's' => 1, 'm' => 60, 'h' => 3600, 'd' => 86400, _ => 0 }
+    let num = (if mult == 0 { s.clone() } else { s[..s.len() - 1].clone() }).trim()
+    let digits = if num.starts_with("+") { num[1..].clone() } else { num }
+    if digits.is_empty() || digits_end(digits, 0) != digits.len() {
+        fail lb.Fail.new(bad)
+    }
+    let n = try { std.text.parse_u64(digits)? } catch { _ => fail lb.Fail.new(bad) }
+    if n == 0 { fail lb.Fail.new(bad) }
+    n.wrapping_mul(std.num.max(mult, 1))
+}
+
+/// `--gpus`: a whole number, or a share of one GPU below 1.
+pub fn parse_gpus(s: str) -> f64 fails { lb.Fail } {
+    let bad = "${lb.debug_str(s)} is not a GPU count like 1 or 2, or a share of one GPU like 0.5"
+    let .Some(g) = parse_float(s.trim()) else { fail lb.Fail.new(bad) }
+    if g < 0.0 || (g >= 1.0 && g.fract() != 0.0) || g > 1024.0 { fail lb.Fail.new(bad) }
+    if g > 0.0 && g < 0.001 { fail lb.Fail.new("${lb.debug_str(s)}: a GPU share must be at least 0.001") }
+    g
+}
+
+/// A memory size in MiB: `512M`, `4G`, `1.5G`, `2T` (also `4GB`, `4GiB`). Units are binary; a bare
+/// number is rejected so `4` can't mean 4 MiB.
+pub fn parse_size(s: str) -> u64 fails { lb.Fail } {
+    let bad = "${lb.debug_str(s)} is not a size like 512M, 4G or 1.5G"
+    let up = s.trim().ascii_upper_str()
+    let t = if up.ends_with("IB") {
+        up[..up.len() - 2].clone()
+    } else if up.ends_with("B") {
+        up[..up.len() - 1].clone()
+    } else {
+        up
+    }
+    if t.is_empty() { fail lb.Fail.new(bad) }
+    let mult: f64 = match t.byte(t.len() - 1) {
+        'K' => 1.0 / 1024.0
+        'M' => 1.0
+        'G' => 1024.0
+        'T' => 1048576.0
+        _ => fail lb.Fail.new(bad)
+    }
+    let .Some(n) = parse_float(t[..t.len() - 1].trim()) else { fail lb.Fail.new(bad) }
+    if n <= 0.0 { fail lb.Fail.new(bad) }
+    let mb = (n * mult).ceil()
+    if mb >= 18446744073709551615.0 { 18446744073709551615 } else { mb.to_u64() }
+}
+
+pub fn parse_env(s: str) -> (str, str) fails { lb.Fail } {
+    let at = s.find("=") ?? 0
+    if at == 0 { fail lb.Fail.new("${lb.debug_str(s)} must look like KEY=VALUE") }
+    (s[..at].clone(), s[at + 1..].clone())
+}
+
+/// `NAME=VALUE`, or `NAME` to take the value from this environment. `NAME=VALUE` never fails here,
+/// because the error would quote the value; the daemon checks the name.
+pub fn parse_secret(s: str) -> (str, str) needs { std.sys.Env } fails { lb.Fail } {
+    if s.contains("=") {
+        let at = s.find("=") ?? 0
+        return (s[..at].clone(), s[at + 1..].clone())
+    }
+    if std.sys.Env.var(s) is .Some(v) { return (s.clone(), v.clone()) }
+    if std.sys.Env.var_bytes(s) is .Some(_) { fail lb.Fail.new("the value of ${lb.debug_str(s)} is not UTF-8") }
+    fail lb.Fail.new("${lb.debug_str(s)} is not set in this environment: export it, or pass NAME=VALUE")
+}
