@@ -410,7 +410,7 @@ test "overload needs load above cores and pressure" {
 
 test "overloaded host takes no jobs until it settles" {
     // The busy sample said 1 core busy with other work; the run queue says otherwise.
-    let hs: Vec<HostView> = [h("contabo", 8), h("laptop", 22)]
+    let hs: Vec<HostView> = [h("homebox", 8), h("laptop", 22)]
     hs[0].reserve = 3
     hs[0].external = 1
     hs[0].overloaded = true
@@ -422,22 +422,22 @@ test "overloaded host takes no jobs until it settles" {
     assert pick(hs, d) is .None
     // It can run once load settles.
     assert placeable(hs, d)
-    // Load back under the core count: contabo takes work again.
+    // Load back under the core count: homebox takes work again.
     hs[0].overloaded = false
     assert pick(hs, d) == .Some(0)
     assert hs[0].free() == 4
 }
 
 test "fallback host only gets jobs others have no room for" {
-    // contabo runs the daemon: least loaded, but it goes last.
-    let hs: Vec<HostView> = [h("contabo", 8), h("pc", 4), h("laptop", 4)]
+    // homebox runs the daemon: least loaded, but it goes last.
+    let hs: Vec<HostView> = [h("homebox", 8), h("pc", 4), h("laptop", 4)]
     hs[0].fallback = true
     hs[1].external = 2
     assert place(mut hs, 6, one()) == [0, 2, 4]
     // Only when the others are full does it take jobs.
     assert place(mut hs, 3, one()) == [3, 0, 0]
     // A job the others can't fit goes there right away.
-    let hs: Vec<HostView> = [h("contabo", 8), h("pc", 4)]
+    let hs: Vec<HostView> = [h("homebox", 8), h("pc", 4)]
     hs[0].fallback = true
     assert pick(hs, Demand { cpus: 6 }) == .Some(0)
     // So does one only it matches.
