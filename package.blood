@@ -3,6 +3,10 @@ Package {
     version: "0.1.0"
     entry: "lb.main"
     toolchain: "0.0.24"
+    ffi: Ffi {
+        // lb.secretstore.Sys; `bind` and `recvmsg` are for its tests only.
+        symbols: ["memfd_create", "socket", "sendmsg", "fcntl", "getppid", "calloc", "bcopy", "free", "bind", "recvmsg", "setsockopt"]
+    }
     deps: [
         Dep { name: "toml", source: .Blood }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

@@ -1,0 +1,207 @@
+/// Which build of lb this is, and whether the daemon runs the same one.
+///
+/// The version in `package.blood` only changes at a release, so two builds of `main` days apart
+/// both say `0.1.0`. `build.sh` adds the git commit, so `lb` can tell when the daemon still runs an
+/// older binary.
+namespace lb.version
+
+/// The semver part alone.
+pub const SEMVER: str = "0.1.0"
+
+/// What the `x-lb-build` header says when the build is unknown.
+pub const UNKNOWN: str = "unknown"
+
+/// `0.1.0 (aa957c7)`: the version plus the build, as `lb --version` prints it.
+pub fn version() -> str {
+    if BUILD_RAW.is_empty() { SEMVER.clone() } else { "$SEMVER ($BUILD_RAW)" }
+}
+
+/// The git commit this lb was built from (`aa957c7`, or `aa957c7-dirty` when tracked files had
+/// changes), if the build knew it.
+pub fn build() -> Option<str> {
+    if BUILD_RAW.is_empty() { .None } else { .Some(BUILD_RAW.clone()) }
+}
+
+/// The build a daemon reports.
+@derive(Eq, Show)
+pub enum Build {
+    /// It doesn't report one: it is older than build ids.
+    Absent
+    /// It was built without knowing its commit.
+    Unknown
+    Known { commit: str }
+}
+
+/// From the `x-lb-build` header.
+pub fn Build.from_header(v: Option<str>) -> Build {
+    match v {
+        .None => .Absent
+        .Some(b) => if b.is_empty() || b == UNKNOWN { .Unknown } else { .Known(b.clone()) }
+    }
+}
+
+/// From `/health`'s `build` field (`null` when unknown).
+pub fn Build.from_health(h: std.json.Value) -> Build {
+    let .Some(v) = h.get_view("build") else { return .Absent }
+    if v.as_str() is .Some(b) && !b.is_empty() { .Known(b.clone()) } else { .Unknown }
+}
+
+/// Whether a daemon running `version`/`build` runs the same lb as one built as
+/// `mine_version`/`mine_build`. Builds are compared only when both are known; a daemon too old to
+/// report its build is another build.
+pub fn same(mine_version: str, mine_build: Option<str>, version: str, build: Build) -> bool {
+    if version != mine_version { return false }
+    let .Some(mine) = mine_build else { return true }
+    match build {
+        .Unknown => true
+        .Absent => false
+        .Known(theirs) => mine == theirs
+    }
+}
+
+/// `0.1.0 (aa957c7)`, as `lb --version` would print it.
+pub fn describe(version: str, build: Build) -> str {
+    match build {
+        .Known(b) => "$version ($b)"
+        .Unknown => version.clone()
+        .Absent => "$version (an older build)"
+    }
+}
+
+/// `daemon is 0.1.0 (aa957c7), lb is ...`, side by side, when they differ.
+pub fn mismatch(version: str, build: Build) -> Option<str> {
+    if same(SEMVER, lb.version.build(), version, build) { return .None }
+    .Some("daemon is ${describe(version, build)}, lb is ${lb.version.version()}")
+}
+
+/// The binary a still-running daemon was started from was replaced (or removed) since.
+@derive(Eq, Show)
+pub struct Stale {
+    pub path: str
+    /// When the file now at `path` was written (ms since the epoch); `.None` when nothing is there
+    /// any more.
+    pub installed_ms: Option<u64>
+}
+
+pub fn Stale.describe(s: Stale) -> str {
+    match s.installed_ms {
+        .Some(ms) => "the daemon runs an older lb than ${s.path} (installed ${utc(ms)})"
+        .None => "the daemon's binary ${s.path} was deleted after it started"
+    }
+}
+
+/// Split a `/proc/<pid>/exe` link target into the path and whether the kernel marked the file
+/// deleted (replaced by a rename, or removed).
+pub fn parse_exe_link(link: str) -> (str, bool) {
+    let cut = try { std.text.strip_suffix(link, " (deleted)")? } catch { NotFound {} => return (link.clone(), false) }
+    (cut, true)
+}
+
+/// Whether the daemon's binary is newer than the daemon: it was replaced (`deleted`: the running
+/// file is gone from `path`) or rewritten in place after `started_ms`. `mtime_ms` is that of the
+/// file now at `path`.
+pub fn judge_stale(path: str, deleted: bool, mtime_ms: Option<u64>, started_ms: u64) -> Option<Stale> {
+    // A second of slack: an install right before the start isn't newer.
+    let newer = if mtime_ms is .Some(m) { m > started_ms && m - started_ms > 1000 } else { false }
+    if deleted || newer { .Some(Stale { path: path.clone(), installed_ms: mtime_ms }) } else { .None }
+}
+
+/// Whether a daemon URL points at this machine.
+pub fn is_local_url(url: str) -> bool {
+    let authority = after(url, "://").split("/")[0].clone()
+    let parts = authority.split("@")
+    if parts.len() > 0 { authority = parts[parts.len() - 1].clone() }
+    let host = if authority.starts_with("[") {
+        authority[1..].clone().split("]")[0].clone()
+    } else {
+        authority.split(":")[0].clone()
+    }
+    if std.text.eq_ignore_ascii_case(host, "localhost") { return true }
+    let ip = try { std.sys.IpAddr.parse(host)?.text() } catch { std.Malformed { .. } => return false }
+    ip == "::1" || (ip.starts_with("127.") && !ip.contains(":"))
+}
+
+/// What follows the first `sep` in `s`, or all of `s` without one.
+fn after(s: str, sep: str) -> str {
+    let at = s.find(sep) ?? return s.clone()
+    s[at + sep.len()..].clone()
+}
+
+/// Best effort, Linux only: whether the local daemon `pid`, started at `started_ms`, runs a binary
+/// that was replaced since. Silent (`.None`) wherever it can't tell: another user's process, a pid
+/// that isn't an lb (a tunnel to a remote daemon), or another OS.
+pub fn stale_daemon(pid: u64, started_ms: u64) -> Option<Stale> needs { std.sys.Fs } {
+    if !(std.os.target() is .Linux) { return .None }
+    let link = std.sys.Fs.read_link("/proc/$pid/exe") ?? return .None
+    let (path, deleted) = parse_exe_link(link)
+    let name = std.path.file_name(path) ?? return .None
+    if !name.starts_with("lb") { return .None }
+    judge_stale(path, deleted, mtime_ms(path), started_ms)
+}
+
+/// When the file at `path` was last written (ms since the epoch), if it can be read.
+fn mtime_ms(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return .None
+    if st.modified.ns < 0 { .None } else { .Some((st.modified.ns / 1_000_000).to_u64()) }
+}
+
+/// `2026-12-08 14:03 UTC`.
+pub fn utc(ms: u64) -> str {
+    let mins = ms / 60_000
+    let day = std.num.min((mins / 1440).to_i64(), std.time.CIVIL_MAX_DAY)
+    let rem = mins % 1440
+    "${std.time.format_date(std.time.civil_from_days(day))} ${two(rem / 60)}:${two(rem % 60)} UTC"
+}
+
+fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// The `lb` binary the installed systemd unit starts, if there is a unit.
+pub fn unit_exe(unit: str) -> Option<str> {
+    for l in unit.lines() {
+        let line = std.text.strip_prefix(l.trim(), "ExecStart=") ?? continue
+        return exec_path(line)
+    }
+    .None
+}
+
+/// The program in the value of an `ExecStart=` line, without its quotes and escapes.
+fn exec_path(line: str) -> Option<str> {
+    let b: [u8] = line
+    let i: u64 = 0
+    while i < b.len() && (b[i] == '-' || b[i] == '@' || b[i] == '+' || b[i] == '!' || b[i] == ':') { i += 1 }
+    let quoted = i < b.len() && b[i] == '"'
+    if quoted { i += 1 }
+    let out = std.bytes.Bytes.new()
+    while i < b.len() {
+        let c = b[i]
+        i += 1
+        if quoted && c == '"' { break }
+        if !quoted && (c == ' ' || c == '\t') { break }
+        if quoted && c == '\\' {
+            if i < b.len() { out.push_byte(b[i]) }
+            i += 1
+            continue
+        }
+        // `%%` and `$$` stand for one of them.
+        if (c == '%' || c == '$') && i < b.len() && b[i] == c { i += 1 }
+        out.push_byte(c)
+    }
+    if out.is_empty() { .None } else { .Some(std.text.from_utf8_lossy(out)) }
+}
+
+/// The fix for a daemon that runs another build: `lb restart`, unless the unit starts another
+/// binary than this lb, which a restart wouldn't change.
+pub fn restart_fix(unit: Option<str>, me: Option<str>) -> str needs { std.sys.Fs } {
+    if unit is .Some(u) && me is .Some(mine) {
+        if unit_exe(u) is .Some(exe) && canon(exe) != canon(mine) {
+            return "lb init --keep-config  # the unit starts $exe, not this lb ($mine); this points it here and restarts the daemon"
+        }
+    }
+    "lb restart  # the daemon keeps running the old binary until restarted"
+}
+
+/// `p` with its links resolved, or as it is when nothing is there.
+fn canon(p: str) -> str needs { std.sys.Fs } {
+    let there = try { let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))?; true } catch { std.sys.IoError { .. } => false }
+    if there { std.path.resolve(p) ?? p.clone() } else { p.clone() }
+}

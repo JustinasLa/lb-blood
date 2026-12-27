@@ -1,0 +1,322 @@
+/// Runs a bash script on a host: `sh -c <shell>` locally, or the system `ssh` binary for remote
+/// hosts so ~/.ssh/config, keys and known_hosts apply.
+///
+/// Everything here blocks. A long-running child is a `std.sys.IoChild` from [[spawn]]: it is linear,
+/// so the compiler makes its owner end it (`close`, `close_exit`, `wait`, `abort` or `detach`).
+namespace lb.transport
+
+/// Jobs per multiplexed ssh connection. sshd's MaxSessions defaults to 10; stay under it and leave
+/// room.
+pub const JOBS_PER_MUX: u32 = 8
+
+/// How long one [[send]] to a worker may take.
+pub const SEND_TIMEOUT: u64 = 60_000_000_000
+
+/// Which ssh control socket a command uses.
+@derive(Copy, Eq, Show)
+pub enum Mux {
+    /// Probes and cancels.
+    Control
+    /// The Nth job connection pool.
+    Job { n: u64 }
+}
+
+fn control_path(mux_dir: str, mux: Mux) -> str {
+    let tag = match mux { .Control => "ctl", .Job(n) => "j$n" }
+    "ControlPath=$mux_dir/%C-$tag"
+}
+
+fn common_opts(mux_dir: str, mux: Mux, master: str) -> Vec<str> {
+    let args: Vec<str> = []
+    for o in [
+        "BatchMode=yes",
+        "ConnectTimeout=10",
+        "ServerAliveInterval=15",
+        "ServerAliveCountMax=4",
+        "ControlMaster=$master",
+        control_path(mux_dir, mux),
+        "ControlPersist=120",
+    ] {
+        args.push("-o")
+        args.push(o.clone())
+    }
+    args
+}
+
+/// How a host's shell is started so it can read lines from a stdin that stays open.
+@derive(Copy, Eq, Show)
+pub enum Launch {
+    /// Run the shell command as it is.
+    Plain
+    /// Windows hosts whose ssh default shell is PowerShell: bash started there sees garbage whenever
+    /// its stdin is empty, so PowerShell starts bash itself and forwards stdin to it line by line.
+    Pump
+}
+
+/// PowerShell that starts `shell` and forwards its own stdin to it, or `.None` if `shell` can't be
+/// split into a program and arguments safely.
+pub fn pump_command(shell: str) -> Option<str> { pump_command_prio(shell, false) }
+
+/// Like [[pump_command]], optionally lowering the worker shell's Windows priority class once at
+/// startup so individual jobs inherit it without spawning `nice` + `bash` per job.
+pub fn pump_command_prio(shell: str, low_cpu_priority: bool) -> Option<str> {
+    let exe = shell.trim()
+    let args = ""
+    if (try exe.find(" ")).ok() is .Some(at) {
+        args = exe[at + 1..].clone().trim()
+        exe = exe[..at].clone()
+    }
+    if exe.is_empty() { return .None }
+    for c in ["\"", "'", "`", "$"] { if shell.contains(c) { return .None } }
+    let out = "$$s=New-Object Diagnostics.ProcessStartInfo '$exe','$args';"
+    out.push(r"$s.UseShellExecute=$false;$s.RedirectStandardInput=$true;")
+    out.push(r"$p=[Diagnostics.Process]::Start($s);")
+    if low_cpu_priority { out.push(r"try{$p.PriorityClass='BelowNormal'}catch{};") }
+    out.push(r"$w=$p.StandardInput;")
+    out.push(r"foreach($l in $input){$w.Write($l+[char]10);$w.Flush()};")
+    out.push(r"$w.Close();$p.WaitForExit();exit $p.ExitCode")
+    .Some(out)
+}
+
+fn add(mut args: Vec<str>, more: [str]) { for a in more { args.push(a.clone()) } }
+
+pub fn ssh_args(to: lb.config.SshDest, shell: str, mux_dir: str, mux: Mux) -> Vec<str> {
+    let args: Vec<str> = ["-T"]
+    add(mut args, common_opts(mux_dir, mux, "auto"))
+    add(mut args, to.opts)
+    add(mut args, [to.dest.clone(), shell.clone()])
+    args
+}
+
+/// Make sure the control master for `mux` is up, so the jobs that follow only open channels on it.
+/// Without this, many jobs starting at once each open their own connection and trip sshd's
+/// MaxStartups (connection resets). Call it with a per-pool lock held. A no-op for local hosts.
+pub fn ensure_master(host: lb.config.HostConfig, mux_dir: str, mux: Mux)
+    needs { std.sys.Fs, std.sys.Process } fails { lb.Fail } {
+    let .Some(to) = host.ssh_dest() else { return }
+    let check: Vec<str> = ["-o", control_path(mux_dir, mux)]
+    add(mut check, to.opts)
+    add(mut check, ["-O", "check", to.dest.clone()])
+    let up = try { run_quiet(ssh(move check))? is .Code(0) } catch { std.sys.IoError { .. } => false }
+    if up { return }
+    // -f: background once authenticated; -N: no remote command.
+    let err_file = std.path.join(mux_dir, "master-${host.name}.err")
+    try {
+        let fd = std.sys.Fs.open(err_file, .Truncate)?
+        std.sys.Fs.close(move fd)?
+    } catch { e => fail lb.Fail.new(io_text(e)) }
+    let args: Vec<str> = ["-f", "-N"]
+    add(mut args, common_opts(mux_dir, mux, "yes"))
+    add(mut args, to.opts)
+    add(mut args, [to.dest.clone()])
+    let cmd = ssh(move args)
+    cmd.stderr = .File { path: err_file.clone() }
+    cmd.timeout_ns = 25_000_000_000
+    let done = try run_quiet(cmd)
+    let detail = std.sys.Fs.read_text(err_file) ?? ""
+    std.sys.Fs.remove(err_file) ?? ()
+    match done {
+        .Ok(status) => {
+            if status is .Code(0) { return }
+            fail lb.Fail.new("ssh ${to.dest} failed (exit ${exit_code(status) ?? -1}): ${last_line(detail)}")
+        }
+        .Err(e) => {
+            if e.kind is .TimedOut { fail lb.Fail.new("ssh ${to.dest} timed out") }
+            fail lb.Fail.new("cannot run ssh: ${io_text(e)}")
+        }
+    }
+}
+
+fn ssh(move args: Vec<str>) -> std.sys.Command {
+    std.sys.Command { args, stdout: .Null, stderr: .Null, ..std.sys.command("ssh") }
+}
+
+/// Run `cmd` to its end with an empty stdin and its own `stdout` and `stderr`. Past its
+/// `timeout_ns` it is killed.
+fn run_quiet(cmd: std.sys.Command) -> std.sys.Exit needs { std.sys.Process } fails { std.sys.IoError } {
+    let kid = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: cmd.stdout.clone(), stderr: cmd.stderr.clone(), ..options()
+    })?
+    std.sys.IoChild.wait(move kid)?
+}
+
+/// The last line of `s` that isn't blank (ssh puts the reason there).
+pub fn last_line(s: str) -> str {
+    let last = ""
+    for l in s.lines() { if !l.trim().is_empty() { last = l.trim() } }
+    last
+}
+
+/// A command that reads a bash script on stdin and runs it on `host`. Start it with [[spawn]].
+pub fn command(host: lb.config.HostConfig, mux_dir: str, mux: Mux, launch: Launch) -> std.sys.Command {
+    let shell = host.shell_cmd()
+    let .Some(to) = host.ssh_dest() else {
+        // The daemon's own systemd hand-off isn't for its jobs.
+        let args: Vec<str> = []
+        for name in lb.secretstore.SYSTEMD_ENV {
+            args.push("-u")
+            args.push(name.clone())
+        }
+        for a in ["sh", "-c", shell] { args.push(a.clone()) }
+        return std.sys.Command { args: move args, ..std.sys.command("env") }
+    }
+    if launch is .Pump { shell = pump_command_prio(shell, host.low_cpu_priority) ?? shell }
+    std.sys.Command { args: ssh_args(to, shell, mux_dir, mux), ..std.sys.command("ssh") }
+}
+
+/// Piped stdin, stdout and stderr. The child stays in our process group and only it is killed, not
+/// what it started, so a job that was cut loose outlives its worker.
+fn options() -> std.sys.SpawnOptions { std.sys.SpawnOptions { own_group: false, ..std.sys.SpawnOptions.piped() } }
+
+/// Start a [[command]] with stdin, stdout and stderr piped.
+pub fn spawn(cmd: std.sys.Command) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.spawn_io(cmd, options())?
+}
+
+/// What [[read]] got.
+@derive(Copy, Eq, Show)
+pub enum Got {
+    /// New bytes were appended.
+    Data
+    /// Nothing came within the time given.
+    Idle
+    /// The child's stdout closed (a read error ends the stream like a clean close does).
+    Eof
+}
+
+/// Append the next piece of `kid`'s stdout to `into`, waiting at most `timeout_ns` for one.
+pub fn read(mut kid: std.sys.IoChild, mut into: std.bytes.Bytes, timeout_ns: u64) -> Got {
+    try {
+        if kid.read_stdout_within(mut into, timeout_ns)? == 0 { .Eof } else { .Data }
+    } catch { e => if e.kind is .TimedOut { .Idle } else { .Eof } }
+}
+
+/// Write all of `bytes` to `kid`'s stdin, or fail `TimedOut` after `timeout_ns`. What the child
+/// prints meanwhile is kept for the next [[read]], so neither side can block the other.
+pub fn send(mut kid: std.sys.IoChild, bytes: [u8], timeout_ns: u64)
+    needs { std.sys.Clock } fails { std.sys.IoError } {
+    let started = std.sys.Clock.now()
+    let at: u64 = 0
+    let pause: u64 = 1_000_000
+    while at < bytes.len() {
+        let wrote = try { kid.write_some(bytes[at..])? } catch {
+            e => if e.kind is .WouldBlock { 0 } else { fail std.sys.io(e.kind, e.path) }
+        }
+        if wrote > 0 {
+            at += wrote
+            pause = 1_000_000
+            continue
+        }
+        if std.sys.Clock.now() - started >= timeout_ns { fail std.sys.io(.TimedOut, "") }
+        if std.tasks.scope_cancelled() { fail std.sys.io_of(std.os.EINTR, "") }
+        // The pipe is full. Once the child is gone, something it started may still hold the pipe.
+        if kid.wait_within(pause)? is .Some(_) { std.time.sleep(std.time.nanos(pause)) }
+        pause = std.num.min(pause * 2, 20_000_000)
+    }
+}
+
+/// Send the file at `path` to `kid`, `piece` bytes at a time, so it is never in memory whole:
+/// `head(its length)` first, then `frame(bytes)` for each piece. False if the file can't be opened;
+/// nothing was sent then.
+pub fn send_file(mut kid: std.sys.IoChild, path: str, piece: u64, head: u64 -> str, frame: [u8] -> str) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read) ?? return false
+    defer std.sys.Fs.close_quiet(move fd)
+    let len = std.sys.Fs.size(fd)?
+    send(mut kid, head(len), SEND_TIMEOUT)?
+    let buf = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < len {
+        buf.clear()
+        let want = std.num.min(piece, len - at)
+        if std.sys.Fs.read_at(fd, at, want, mut buf)? < want { fail std.sys.io(.UnexpectedEof, path) }
+        send(mut kid, frame(buf), SEND_TIMEOUT)?
+        at += want
+    }
+    true
+}
+
+/// Run `cmd` to its end with the file at `path` as its stdin, passed on in pieces (`git index-pack
+/// --stdin`). A command that stops reading early isn't an error here: its exit status says why.
+pub fn run_on_file(cmd: std.sys.Command, path: str) -> std.sys.Output
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let kid = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdout: cmd.stdout.clone(), stderr: cmd.stderr.clone(), ..options()
+    })?
+    let fed = try copy_in(mut kid, fd)
+    if fed is .Err(e) && !(e.kind is .BrokenPipe) {
+        std.sys.IoChild.abort(move kid)
+        fail std.sys.io(e.kind, e.path)
+    }
+    std.sys.IoChild.close(move kid)?
+}
+
+fn copy_in(mut kid: std.sys.IoChild, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Fs.read_some_max(fd, mut buf, 262_144)? > 0 {
+        kid.write_all(buf)?
+        buf.clear()
+    }
+}
+
+/// The exit code, or `.None` when a signal ended the child.
+pub fn exit_code(e: std.sys.Exit) -> Option<i32> { if e is .Code(c) { .Some(c.to_i32()) } else { .None } }
+
+/// An I/O error the way Rust's lb words it: `Connection refused (os error 111)`.
+pub fn io_text(e: std.sys.IoError) -> str {
+    let code: i32 = match e.kind {
+        .NotFound => std.os.ENOENT
+        .Denied => std.os.EACCES
+        .NotPermitted => std.os.EPERM
+        .Exists => std.os.EEXIST
+        .NotDir => std.os.ENOTDIR
+        .IsDir => std.os.EISDIR
+        .NotEmpty => std.os.ENOTEMPTY
+        .Invalid => std.os.EINVAL
+        .TimedOut => std.os.ETIMEDOUT
+        .BrokenPipe => std.os.EPIPE
+        .WouldBlock => std.os.EAGAIN
+        .UnexpectedEof => return "failed to fill whole buffer"
+        .Other(c) => c
+    }
+    "${(std.os.Errno { code }).message()} (os error $code)"
+}
+
+@derive(Eq, Show)
+pub struct ScriptOutput {
+    pub code: Option<i32>
+    pub stdout: str
+    pub stderr: str
+}
+
+/// Run a short script (probe, cancel) to completion with a timeout.
+pub fn run_script(host: lb.config.HostConfig, mux_dir: str, script: str, timeout: std.time.Duration) -> ScriptOutput
+    needs { std.sys.Process } fails { lb.Fail } {
+    let cmd = command(host, mux_dir, .Control, .Plain)
+    // 0 would mean no limit.
+    cmd.timeout_ns = if timeout.ns > 0 { timeout.ns.to_u64() } else { 1 }
+    let kid = try { spawn(cmd)? } catch {
+        e => fail lb.Fail.new(io_text(e)).context("cannot start transport for ${host.name}")
+    }
+    let out = try { feed(move kid, script)? } catch {
+        e => {
+            if e.kind is .TimedOut { fail lb.Fail.new("timed out after ${cmd.timeout_ns / 1_000_000_000}s") }
+            fail lb.Fail.new(io_text(e))
+        }
+    }
+    ScriptOutput { code: exit_code(out.status), stdout: out.stdout.clone(), stderr: out.stderr.clone() }
+}
+
+/// Send `script`, close stdin and wait for the end, all within the command's own time limit.
+fn feed(move kid: std.sys.IoChild, script: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let sent = try kid.write_all(script)
+    // A child that doesn't read its script to the end says why itself.
+    if sent is .Err(e) && e.kind is .TimedOut {
+        std.sys.IoChild.abort(move kid)
+        fail std.sys.io(e.kind, e.path)
+    }
+    // `close` kills and reaps the child when it fails.
+    std.sys.IoChild.close(move kid)?
+}

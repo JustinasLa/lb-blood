@@ -1,0 +1,108 @@
+namespace lb.version
+
+test "version has the build" {
+    match build() {
+        .Some(b) => { assert version() == "$SEMVER ($b)" }
+        .None => { assert version() == SEMVER }
+    }
+}
+
+test "builds are compared when both known" {
+    let a: Option<str> = .Some("aaa")
+    assert same("0.1.0", a, "0.1.0", .Known("aaa"))
+    assert !same("0.1.0", a, "0.1.0", .Known("bbb"))
+    assert !same("0.1.0", a, "0.1.0", .Known("aaa-dirty"))
+    assert !same("0.1.0", a, "0.2.0", .Known("aaa"))
+    // A daemon from before build ids is another build...
+    assert !same("0.1.0", a, "0.1.0", .Absent)
+    // ...but an unknown build on either side compares the version only.
+    assert same("0.1.0", a, "0.1.0", .Unknown)
+    assert same("0.1.0", .None, "0.1.0", .Known("bbb"))
+    assert same("0.1.0", .None, "0.1.0", .Absent)
+    assert !same("0.1.0", .None, "0.2.0", .Unknown)
+}
+
+test "builds from header and health" {
+    assert Build.from_header(.None) == Build.Absent
+    assert Build.from_header(.Some("unknown")) == Build.Unknown
+    assert Build.from_header(.Some("")) == Build.Unknown
+    assert Build.from_header(.Some("aa957c7")) == Build.Known("aa957c7")
+    assert Build.from_health(std.json.Value.parse(r#"{"version": "0.1.0"}"#)?) == Build.Absent
+    assert Build.from_health(std.json.Value.parse(r#"{"build": null}"#)?) == Build.Unknown
+    assert Build.from_health(std.json.Value.parse(r#"{"build": "aa957c7-dirty"}"#)?) == Build.Known("aa957c7-dirty")
+}
+
+test "describes builds" {
+    assert describe("0.1.0", .Known("abc1234")) == "0.1.0 (abc1234)"
+    assert describe("0.1.0", .Unknown) == "0.1.0"
+    assert describe("0.1.0", .Absent) == "0.1.0 (an older build)"
+    assert mismatch(SEMVER, Build.from_header(build())) is .None
+    assert mismatch("0.0.1", .Known("abc1234")) == .Some("daemon is 0.0.1 (abc1234), lb is ${version()}")
+}
+
+test "exe links" {
+    let (p, gone) = parse_exe_link("/home/a/.local/bin/lb (deleted)")
+    assert p == "/home/a/.local/bin/lb" && gone
+    let (q, there) = parse_exe_link("/usr/bin/lb")
+    assert q == "/usr/bin/lb" && !there
+}
+
+test "stale when replaced or rewritten" {
+    let p = "/bin/lb"
+    let started: u64 = 1_000_000
+    assert judge_stale(p, false, .Some(started - 5000), started) is .None
+    assert judge_stale(p, false, .Some(started + 500), started) is .None
+    let .Some(s) = judge_stale(p, false, .Some(started + 60_000), started) else { fail NotFound {} }
+    assert s.installed_ms == .Some(started + 60_000)
+    // Replaced by a rename: the new file can even be older (a copy that kept its mtime).
+    assert judge_stale(p, true, .Some(started - 5000), started) is .Some(_)
+    let .Some(gone) = judge_stale(p, true, .None, started) else { fail NotFound {} }
+    assert gone.describe().contains("was deleted")
+    let t = Stale { path: "/home/a/.local/bin/lb", installed_ms: .Some(1_765_202_580_000) }
+    assert t.describe() == "the daemon runs an older lb than /home/a/.local/bin/lb (installed 2025-12-08 14:03 UTC)"
+}
+
+test "utc dates" {
+    assert utc(0) == "1970-01-01 00:00 UTC"
+    assert utc(951_782_400_000) == "2000-02-29 00:00 UTC"
+    assert utc(1_798_761_599_000) == "2026-12-31 23:59 UTC"
+    // Not in the original: no trap on an absurd time.
+    assert utc(std.u64.MAX).ends_with(" UTC")
+}
+
+test "local urls" {
+    for u in ["http://127.0.0.1:7878", "http://localhost:7878/", "http://[::1]:7878", "http://127.0.0.2", "localhost:7878"] {
+        assert is_local_url(u)
+    }
+    for u in ["http://10.0.0.5:7878", "https://box.tail.ts.net:7878", "http://127.0.0.1.evil.com", ""] {
+        assert !is_local_url(u)
+    }
+}
+
+test "unit exec start" {
+    assert unit_exe("[Service]\nExecStart=/opt/lb/bin/lb serve\n") == .Some("/opt/lb/bin/lb")
+    assert unit_exe("ExecStart=\"/home/a b/lb\" serve --config \"/etc/lb/100%%.toml\"\n") == .Some("/home/a b/lb")
+    assert unit_exe("ExecStart=\"/x/50%%/l\\\"b\" serve\n") == .Some("/x/50%/l\"b")
+    assert unit_exe("[Unit]\n") is .None
+}
+
+test "fix points the unit at this lb" {
+    provide { std.sys.Host } {
+        let me: Option<str> = .Some("/nonexistent/new/lb")
+        let f = restart_fix(.Some("ExecStart=/nonexistent/old/lb serve\n"), me)
+        assert f.starts_with("lb init --keep-config") && f.contains("/nonexistent/old/lb")
+        assert restart_fix(.Some("ExecStart=/nonexistent/new/lb serve\n"), me).starts_with("lb restart")
+        assert restart_fix(.None, me).starts_with("lb restart")
+    }
+}
+
+// Not in the original: the /proc lookup itself, on this test's own process.
+test "stale daemon looks at the real process" {
+    provide { std.sys.Host } {
+        // The test runner isn't an lb, and there is no pid 0.
+        assert stale_daemon(std.sys.Process.pid().to_u64(), 0) is .None
+        assert stale_daemon(0, 0) is .None
+        assert mtime_ms("/bin/sh") is .Some(_)
+        assert mtime_ms("/nonexistent") is .None
+    }
+}

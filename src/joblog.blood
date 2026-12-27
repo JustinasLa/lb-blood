@@ -1,0 +1,172 @@
+/// A job's log on the daemon, with a size cap.
+///
+/// Readers follow a log by byte offset, so the log file is only ever appended to. Once it reaches
+/// half the cap it stops growing: output goes to a ring file next to it (`<id>.log.tail`) that keeps
+/// the most recent bytes, and when the attempt ends that tail is appended after a line that says how
+/// much was cut. A job's log so ends up as its first and its last output, about `max` bytes in all,
+/// and the job itself never notices.
+namespace lb.joblog
+
+/// The smallest tail kept, even when an earlier attempt already filled the log.
+const MIN_TAIL: u64 = 64 * 1024
+/// How far into the tail to look for a line start, so it doesn't begin mid-line.
+const LINE_SEARCH: u64 = 4096
+/// Logs hold job output: only their owner may read them (mode 600).
+const PRIVATE: u32 = 0o600
+
+/// An open log. Blood has no `Drop`, but the `Fd` makes the compiler insist on [[JobLog.close]],
+/// which also appends the kept tail. (Not declared `linear`: such a type can't be shared by tasks.)
+pub struct JobLog {
+    file: std.os.Fd
+    path: str
+    /// Bytes in the log file.
+    len: u64
+    /// 0 means no cap.
+    max: u64
+    /// The ring file that holds the newest output once the log is full.
+    tail: Option<std.os.Fd>
+    ring: Ring
+}
+
+/// Where the ring file stands.
+@derive(Copy)
+struct Ring {
+    size: u64 = MIN_TAIL
+    /// Bytes written to the ring so far.
+    written: u64 = 0
+    /// Bytes of output that never reached the daemon (see [[JobLog.gap]]).
+    dropped: u64 = 0
+}
+
+pub fn tail_path(log: str) -> str { "$log.tail" }
+
+fn sub(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+fn add(a: u64, b: u64) -> u64 { if a > std.u64.MAX - b { std.u64.MAX } else { a + b } }
+
+/// `{:.1} MB` as Rust prints it: rounded to a tenth, halves to the even digit.
+fn mb(n: u64) -> str {
+    let unit: u64 = 1024 * 1024
+    let rest = (n % unit) * 10
+    let tenths = (n / unit) * 10 + rest / unit
+    let left = rest % unit
+    if left > unit / 2 || (left == unit / 2 && tenths % 2 == 1) { tenths += 1 }
+    "${tenths / 10}.${tenths % 10} MB"
+}
+
+/// Open (or create) the log at `path` for appending. `max` is the cap in bytes, 0 for none.
+pub fn JobLog.open(path: str, max: u64) -> JobLog needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, PRIVATE)?
+    errdefer std.sys.close_quiet(move file)
+    let len = std.sys.Fs.size(file)?
+    JobLog { file, path: path.clone(), len, max, tail: .None, ring: Ring {} }
+}
+
+/// Write job output. Returns how many bytes the log file grew by.
+pub fn JobLog.write(mut l: JobLog, bytes: [u8]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if l.tail is .Some(t) {
+        ring_write(t, mut l.ring, bytes)?
+        return 0
+    }
+    let head = l.max / 2
+    if l.max == 0 || add(l.len, bytes.len()) <= head {
+        std.sys.Fs.write_all(l.file, bytes)?
+        l.len += bytes.len()
+        return bytes.len()
+    }
+    // This write fills the head: keep what fits, then switch to the tail.
+    let fits = sub(head, l.len)
+    std.sys.Fs.write_all(l.file, bytes[..fits])?
+    // The tail file exists before the note below reaches the log: after a crash it tells the daemon
+    // that the log holds more than the job's output (see `load_attempts` in the daemon).
+    let t = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tail_path(l.path)), .ReadWriteCreateTrunc, PRIVATE)?
+    errdefer std.sys.close_quiet(move t)
+    let note = "\n[lb] log reached ${mb(l.len + fits)} (max_log_mb): output is cut here. The job keeps running; its last output follows when it ends.\n"
+    std.sys.Fs.write_all(l.file, note)?
+    l.len += fits + note.len()
+    l.ring = Ring { size: std.num.max(sub(l.max, l.len), MIN_TAIL) }
+    ring_write(t, mut l.ring, bytes[fits..])?
+    // There was no tail; the match only says so to the compiler.
+    match move std.mem.replace(mut l.tail, .Some(move t)) { .Some(old) => std.sys.close_quiet(move old), .None => {} }
+    fits + note.len()
+}
+
+/// `n` bytes of output are missing here (the host no longer had them for a restarted daemon): write
+/// `note` in their place. Once the log is cut, the note may itself be cut, so the count of what was
+/// cut includes them.
+pub fn JobLog.gap(mut l: JobLog, n: u64, note: [u8]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if l.tail is .Some(_) { l.ring.dropped = add(l.ring.dropped, n) }
+    l.write(note)?
+}
+
+/// Append the kept tail, if any. Returns how many bytes the log grew by.
+pub fn JobLog.finish(mut l: JobLog) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let was: Option<std.os.Fd> = std.mem.replace(mut l.tail, .None)
+    match move was {
+        .None => 0
+        .Some(t) => {
+            let res = try append_tail(mut l, t)
+            std.sys.close_quiet(move t)
+            let _ = try std.sys.Fs.remove(tail_path(l.path))
+            res?
+        }
+    }
+}
+
+fn append_tail(mut l: JobLog, t: std.os.Fd) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let r = l.ring
+    let kept = std.num.min(r.written, r.size)
+    let start = if r.written > r.size { r.written % r.size } else { 0 }
+    let data = std.bytes.Bytes.with_capacity(kept)
+    let _ = std.sys.Fs.read_at(t, start, kept - start, mut data)?
+    let _ = std.sys.Fs.read_at(t, 0, start, mut data)?
+    let skip: u64 = 0
+    if r.written > r.size {
+        for i in 0..std.num.min(data.len(), LINE_SEARCH) {
+            if data.byte(i) == '\n' {
+                skip = i + 1
+                break
+            }
+        }
+    }
+    let shown = data.view_range(skip, data.len())
+    let cut = add(sub(r.written, shown.len()), r.dropped)
+    let note = if cut == 0 {
+        "[lb] nothing more was cut; the rest of the output:\n"
+    } else {
+        "[lb] ${mb(cut)} of output cut. The last ${mb(shown.len())} follows:\n"
+    }
+    std.sys.Fs.write_all(l.file, note)?
+    std.sys.Fs.write_all(l.file, shown)?
+    let n = note.len() + shown.len()
+    if !shown.is_empty() && shown[shown.len() - 1] != '\n' {
+        std.sys.Fs.write_all(l.file, "\n")?
+        n += 1
+    }
+    l.len += n
+    n
+}
+
+/// Output goes to the tail file now, not the log.
+pub fn JobLog.tailing(l: JobLog) -> bool { l.tail is .Some(_) }
+
+/// Ends the log: appends the kept tail if [[JobLog.finish]] hasn't, and closes the file. What Rust
+/// does on drop. (Writes aren't buffered, so there is no `flush`.)
+pub fn JobLog.close(move l: JobLog) needs { std.sys.Fs } {
+    let _ = try l.finish()
+    let JobLog { file, tail, path: _, len: _, max: _, ring: _ } = move l
+    std.sys.close_quiet(move file)
+    match move tail { .Some(t) => std.sys.close_quiet(move t), .None => {} }
+}
+
+fn ring_write(t: std.os.Fd, mut r: Ring, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Only the last `size` bytes can survive; skip ahead to them.
+    let at = sub(bytes.len(), r.size)
+    r.written += at
+    while at < bytes.len() {
+        let pos = r.written % r.size
+        let n = std.num.min(r.size - pos, bytes.len() - at)
+        let _ = std.sys.Fs.write_at(t, pos, bytes[at..at + n])?
+        r.written += n
+        at += n
+    }
+}

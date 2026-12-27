@@ -1,0 +1,19 @@
+namespace lb.log
+
+test "a line looks like tracing's" {
+    let at: i64 = 1_798_329_190_037_199_500
+    let fields: [std.log.Field; 2] = [.Str("host", "pc"), .Uint("cores", 8)]
+    let got = line(at, .Info, "daemon", "host online", fields, false)
+    assert got.ends_with(".037199Z  INFO loadbearer::daemon: host online host=pc cores=8\n")
+    assert got.starts_with("2026-12-26T")
+    assert line(at, .Error, "server", "x", [], false).contains("Z ERROR loadbearer::server: x\n")
+    assert line(at, .Warn, "server", "x", [], true).contains("\u{1b}[33m WARN\u{1b}[0m")
+}
+
+test "RUST_LOG sets the level" {
+    assert least("") == std.log.Level.severity(.Info)
+    assert least("debug") == std.log.Level.severity(.Debug)
+    assert least("info,loadbearer=warn") == std.log.Level.severity(.Warn)
+    assert least("hyper=trace") == std.log.Level.severity(.Info)
+    assert least("off") == 255
+}
