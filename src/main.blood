@@ -1,6 +1,13 @@
 namespace lb
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("lb: the port to Blood is in progress")
-    1
+/// Until the command line is here, `lb CONFIG` runs the daemon.
+pub fn main() -> u8 {
+    let (least, colour) = provide { std.sys.Host } { lb.log.from_env() }
+    provide { std.sys.Host, std.tasks.PoolTasks, lb.log.Out(least, colour), lb.secretstore.Sys, lb.server.Sock } {
+        let path = std.sys.Env.arg(0) ?? return 2
+        try {
+            lb.server.serve(lb.config.load(path)?)?
+            0
+        } catch { e => { std.sys.Stdio.eprintln("Error: $e"); 1 } }
+    }
 }

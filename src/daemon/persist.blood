@@ -1,0 +1,580 @@
+/// What the daemon keeps on disk: jobs.json, history.jsonl, attempts.json, drained.json and
+/// left_behind.json. jobs.json holds every job's spec (its `--env` values too) and the logs hold job
+/// output, so nothing in the state dir is for other local users.
+namespace lb.daemon
+
+/// Finished jobs, one per line.
+const HISTORY: str = "history.jsonl"
+/// Most bytes of logs and `--out` files of finished jobs.
+const KEEP_FINISHED_BYTES: u64 = 10 * 1024 * 1024 * 1024
+/// How long `--out` archives wait to be fetched.
+const OUT_TTL: u64 = 24 * 3600 * SEC
+const PRIVATE: u32 = 0o600
+
+fn warn(msg: str) needs { std.Log } { std.Log.log(.Warn, "daemon", msg) }
+
+fn os_path(p: str) -> std.path.OsPath { std.path.OsPath.from_str(p) }
+
+/// Replace `path` with `bytes`, mode 600 even if the file was already there.
+fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(os_path(path), .Truncate, PRIVATE)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = try std.sys.set_file_mode(fd, PRIVATE)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+/// Like [[write_private]], but whoever reads `path` sees the old bytes or the new ones.
+fn replace_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_private("$path.tmp", bytes)?
+    std.sys.Fs.rename("$path.tmp", path)?
+}
+
+/// Add `bytes` to the end of `path`, made with mode 600.
+fn append_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(os_path(path), .Append, PRIVATE)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+/// The size of a file, 0 when it isn't there.
+fn file_len(path: str) -> u64 needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)) is .Ok(st) { st.len } else { 0 }
+}
+
+fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+fn remove(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.remove(path)) is .Ok(_) }
+
+fn list(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } { std.sys.Fs.list(dir) ?? [] }
+
+// ---------- modes ----------
+
+/// The state dir's own entries, with whether each is a directory. Log files included.
+fn state_entries(state_dir: str) -> Vec<(str, bool)> needs { std.sys.Fs } {
+    let all: Vec<(str, bool)> = [(state_dir.clone(), true)]
+    for n in ["logs", "mux", "snapshots", "out"] { all.push(("$state_dir/$n", true)) }
+    for n in ["jobs.json", "jobs.json.tmp", HISTORY, "$HISTORY.tmp", "drained.json", "drained.json.tmp", "left_behind.json", "left_behind.json.tmp"] {
+        all.push(("$state_dir/$n", false))
+    }
+    for e in list("$state_dir/logs") { all.push(("$state_dir/logs/${e.name}", false)) }
+    let out: Vec<(str, bool)> = []
+    for e in all {
+        if (try std.sys.Fs.stat(e.0)) is .Ok(st) { if !(st.kind is .Symlink) { out.push(e.clone()) } }
+    }
+    out
+}
+
+/// Take group and other access off the state dir and everything lb keeps in it (state left by older
+/// versions was created with the umask).
+fn make_state_private(state_dir: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let home = lb.config.home_dir()
+    let files: Vec<str> = []
+    for (p, is_dir) in state_entries(state_dir) {
+        let st = std.sys.Fs.stat(p) ?? continue
+        // A state_dir of ~ keeps the home directory's own mode.
+        if p == home || st.mode & 0o777 == (if is_dir { 0o700 } else { 0o600 }) { continue }
+        if is_dir { chmod("700", [p.clone()]) } else { files.push(p.clone()) }
+    }
+    if !files.is_empty() { chmod("600", files) }
+}
+
+/// std changes the mode of open files only, and a directory can't be opened for writing.
+fn chmod(mode: str, paths: Vec<str>) needs { std.sys.Process } {
+    let args: Vec<str> = [mode.clone(), "--"]
+    for p in paths { args.push(p.clone()) }
+    let _ = (try std.sys.Process.run(std.sys.Command { args, stdout: .Null, stderr: .Null, ..std.sys.command("chmod") })).ok()
+}
+
+/// Paths in the state dir that other local users can get at, for `lb doctor`.
+pub fn exposed_state_paths(state_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for (p, _) in state_entries(state_dir) {
+        let st = std.sys.Fs.stat(p) ?? continue
+        if st.mode & 0o077 != 0 { out.push(p.clone()) }
+    }
+    out
+}
+
+// ---------- saving ----------
+
+/// What one save of the jobs writes.
+struct Save {
+    active: Vec<lb.api.Job>
+    done: Vec<lb.api.Job>
+    whole: bool
+    dropped: Vec<str>
+    secrets: Option<Map<str, lb.api.Secrets>>
+}
+
+/// Collect what to save now, and forget expired jobs.
+fn Inner.take_save(mut inner: Inner, now: u64, keep_ms: u64, keeps_secrets: bool) -> Option<Save> {
+    if !inner.dirty || inner.stopped { return .None }
+    inner.dirty = false
+    // At most once a minute (a scan of every finished job), or at once when `sweep_history_bytes`
+    // picked some.
+    let dropped: Vec<str> = []
+    if now.saturating_sub(inner.history_checked) >= 60_000 || !inner.evict.is_empty() {
+        inner.history_checked = now
+        dropped = inner.expired(now, keep_ms)
+    }
+    for id in dropped {
+        inner.jobs.remove(id)
+        inner.log_len.remove(id)
+        inner.submit_seq.remove(id)
+        if inner.in_history.remove(id) { inner.history_dead += 1 }
+    }
+    if !dropped.is_empty() {
+        let order: Vec<str> = []
+        for id in inner.order { if inner.jobs.contains(id) { order.push(id.clone()) } }
+        inner.order = order
+    }
+    let gone: Vec<str> = []
+    for id in inner.secrets.keys_view() {
+        if !(inner.jobs.get_view(id) is .Some(j) && !j.state.is_done()) { gone.push(id.clone()) }
+    }
+    for id in gone {
+        inner.secrets.remove(id)
+        inner.secrets_dirty = true
+    }
+    let secrets: Option<Map<str, lb.api.Secrets>> = if keeps_secrets && inner.secrets_dirty { .Some(inner.secrets.clone()) } else { .None }
+    inner.secrets_dirty = false
+    // A finished job is appended to history.jsonl once; the file is written whole only once half its
+    // lines are of jobs it no longer keeps (and at the first save, which tidies it up).
+    let whole = inner.history_rewrite || inner.history_dead >= std.num.max(inner.in_history.len(), 1000)
+    if whole {
+        inner.in_history.clear()
+        inner.history_dead = 0
+        inner.history_rewrite = false
+    }
+    let active: Vec<lb.api.Job> = []
+    let done: Vec<lb.api.Job> = []
+    for id in inner.order {
+        let .Some(j) = inner.jobs.get_view(id) else { continue }
+        if !j.state.is_done() {
+            active.push(j.to_owned())
+        } else if !inner.in_history.contains(id) {
+            inner.in_history.insert(id.clone())
+            done.push(j.to_owned())
+        }
+    }
+    .Some(Save { active, done, whole, dropped, secrets })
+}
+
+fn Daemon.persist(d: Daemon) needs { State } {
+    d.history_io.with({ mut _ => d.persist_now() })
+}
+
+fn Daemon.persist_now(d: Daemon) needs { State } {
+    d.persist_attempts()
+    let now = lb.api.now_ms()
+    let keep_ms = d.cfg.history_hours.saturating_mul(3_600_000)
+    let keeps = d.secret_store is .Ok(_)
+    let .Some(save) = d.inner.with({ mut inner => inner.take_save(now, keep_ms, keeps) }) else { return }
+    // Before jobs.json: a job saved there has its values kept.
+    if save.secrets is .Some(secrets) { if d.secret_store is .Ok(store) {
+        if (try store.save(secrets)) is .Err(e) { warn("cannot keep --secret values for a restart: ${lb.transport.io_text(e)}") }
+    } }
+    for id in save.dropped {
+        remove(d.log_path(id))
+        remove(d.out_path(id))
+    }
+    let jobs = save.active
+    if !d.save_history(save.done, save.whole) {
+        // They stay in jobs.json until history.jsonl takes them.
+        d.inner.with({ mut inner =>
+            for j in save.done { inner.in_history.remove(j.id) }
+            inner.history_rewrite = true
+            inner.dirty = true
+        })
+        for j in save.done { jobs.push(j.clone()) }
+    }
+    replace_private("${d.state_dir}/jobs.json", std.json.encode(jobs)) ?? ()
+}
+
+/// Add finished jobs to history.jsonl, or write it with just `jobs` when `whole`. False if that
+/// failed: the file must then be written whole, since an append may have left half a line.
+fn Daemon.save_history(d: Daemon, jobs: Vec<lb.api.Job>, whole: bool) -> bool needs { State } {
+    if jobs.is_empty() && !whole { return true }
+    let path = "${d.state_dir}/$HISTORY"
+    let text = ""
+    for j in jobs {
+        text.push(std.json.encode(j))
+        text.push("\n")
+    }
+    let res = if whole { try replace_private(path, text) } else { try append_private(path, text) }
+    if res is .Err(e) {
+        warn("cannot save finished jobs in $path: ${lb.transport.io_text(e)}")
+        return false
+    }
+    true
+}
+
+/// Forget the oldest finished jobs once their logs and `--out` files take more than `budget` bytes
+/// together.
+fn Daemon.sweep_history_bytes(d: Daemon, budget: u64) needs { State } {
+    let done: Vec<str> = d.inner.with({ mut inner =>
+        let ids: Vec<str> = []
+        for id in inner.order { if inner.jobs.get_view(id) is .Some(j) { if j.state.is_done() { ids.push(id.clone()) } } }
+        ids
+    })
+    let total: u64 = 0
+    let over: Vec<str> = []
+    for i in 0..done.len() {
+        let id = done[done.len() - 1 - i]
+        total += file_len(d.log_path(id)) + file_len(d.out_path(id))
+        if total > budget { over.push(id.clone()) }
+    }
+    if over.is_empty() { return }
+    d.inner.with({ mut inner =>
+        for id in over { inner.evict.insert(id.clone()) }
+        inner.dirty = true
+    })
+}
+
+/// Save the running attempts' output offsets (`attempts.json`), so a daemon that starts after this
+/// one picks each job's output up where this one left it.
+fn Daemon.persist_attempts(d: Daemon) needs { State } {
+    let copy: Option<(u64, str)> = d.inner.with({ mut inner =>
+        if !inner.attempts_dirty || inner.stopped { .None } else { .Some(inner.attempts_copy()) }
+    })
+    if copy is .Some(c) { d.write_attempts(c.0, c.1) }
+}
+
+/// Save `attempts.json` now, before the caller goes on (rare: when a command starts or ends, and
+/// around an `[lb]` line while it runs).
+fn Daemon.save_attempts_locked(d: Daemon, mut inner: Inner) needs { State } {
+    if inner.stopped { return }
+    let (seq, text) = inner.attempts_copy()
+    d.write_attempts(seq, text)
+}
+
+fn Inner.attempts_copy(mut inner: Inner) -> (u64, str) {
+    inner.attempts_dirty = false
+    inner.attempts_seq += 1
+    (inner.attempts_seq, std.json.encode(inner.attempts))
+}
+
+fn Daemon.write_attempts(d: Daemon, seq: u64, text: str) needs { State } {
+    d.attempts_io.with({ mut saved =>
+        // Otherwise a newer copy is already there.
+        if saved <= seq {
+            saved = seq
+            replace_private("${d.state_dir}/attempts.json", text) ?? ()
+        }
+    })
+}
+
+/// Save the state now (on shutdown and in tests).
+fn Daemon.flush(d: Daemon) needs { State } {
+    d.inner.with({ mut inner =>
+        inner.dirty = true
+        inner.attempts_dirty = true
+    })
+    d.persist()
+}
+
+/// Save the pending cleanups (see [[load_cleanups]]).
+fn save_cleanups(state_dir: str, inner: Inner) needs { State } {
+    let pairs: Vec<Vec<str>> = []
+    for left in inner.cleanups.to_vec_cloned() { pairs.push([inner.hosts[left.hi].cfg.name.clone(), left.id.clone()]) }
+    if (try replace_private("$state_dir/left_behind.json", std.json.encode(pairs))) is .Err(e) {
+        warn("cannot save left_behind.json: ${lb.transport.io_text(e)}")
+    }
+}
+
+/// Save the drained hosts, a JSON list of names.
+fn save_drained(state_dir: str, drained: std.BTreeSet<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    replace_private("$state_dir/drained.json", std.json.encode(drained.to_vec_cloned()))?
+}
+
+// ---------- loading ----------
+
+/// Keep a state file this version can't read all of next to it, since the next save would otherwise
+/// drop what it couldn't read for good.
+fn keep_unreadable(state_dir: str, name: str, bytes: [u8]) needs { State } {
+    let keep = "$state_dir/$name.unreadable-${lb.api.now_ms()}"
+    if (try write_private(keep, bytes)) is .Err(e) {
+        warn("cannot keep a copy of $name at $keep: ${lb.transport.io_text(e)}")
+    } else {
+        warn("kept the original $name as $keep")
+    }
+}
+
+/// Read the jobs in `jobs.json` (a JSON array of jobs). A job this version can't read (say one saved
+/// by a newer version, after a downgrade) is skipped rather than stopping the daemon from starting.
+fn read_jobs(state_dir: str) -> Vec<lb.api.Job> needs { State } {
+    let bytes = std.sys.Fs.read("$state_dir/jobs.json") ?? return []
+    let jobs: Vec<lb.api.Job> = []
+    let bad = false
+    try {
+        for v in std.json.decode_bytes<Vec<std.json.Value>>(bytes)? {
+            match try std.json.decode<lb.api.Job>(std.json.encode(v)) {
+                .Ok(j) => jobs.push(j)
+                .Err(e) => {
+                    warn("skipping a job in jobs.json that this version can't read: $e")
+                    bad = true
+                }
+            }
+        }
+    } catch {
+        e => {
+            warn("jobs.json is unreadable ($e); starting with no job history")
+            bad = true
+        }
+    }
+    if bad { keep_unreadable(state_dir, "jobs.json", bytes) }
+    jobs
+}
+
+/// Read the finished jobs in history.jsonl; of a job saved twice, the later line counts. A line this
+/// version can't read is skipped, and the file kept as with jobs.json, unless it is only a last line
+/// a crash cut short.
+fn read_history(state_dir: str) -> Vec<lb.api.Job> needs { State } {
+    let bytes = std.sys.Fs.read("$state_dir/$HISTORY") ?? return []
+    let jobs: Vec<lb.api.Job> = []
+    let at: Map<str, u64> = Map.new()
+    let bad = false
+    let start: u64 = 0
+    while start < bytes.len() {
+        let end = std.bytes.find_byte(bytes, start, bytes.len(), '\n')
+        if end > start {
+            match try std.json.decode_bytes<lb.api.Job>(bytes[start..end]) {
+                .Ok(j) => if at.get_cloned(j.id) is .Some(k) {
+                    jobs[k] = j
+                } else {
+                    at.insert(j.id.clone(), jobs.len())
+                    jobs.push(j)
+                }
+                // The last line has no newline only if its write was cut short.
+                .Err(e) => if end < bytes.len() {
+                    warn("skipping a job in $HISTORY that this version can't read: $e")
+                    bad = true
+                }
+            }
+        }
+        start = end + 1
+    }
+    if bad { keep_unreadable(state_dir, HISTORY, bytes) }
+    jobs
+}
+
+/// Hosts `lb drain` drained, from drained.json. A missing or unreadable file means none; names not in
+/// the config are dropped (and left out the next time the file is written).
+fn load_drained(state_dir: str, cfg: lb.config.Config) -> std.BTreeSet<str> needs { State } {
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
+    let bytes = std.sys.Fs.read("$state_dir/drained.json") ?? return out
+    let names: Vec<str> = try { std.json.decode_bytes<Vec<str>>(bytes)? } catch {
+        _ => {
+            warn("ignoring unreadable drained.json")
+            return out
+        }
+    }
+    for n in names {
+        if cfg.hosts.find_index({ h => h.name == n }) is .Some(_) {
+            out.insert(n.clone())
+        } else {
+            warn("drained.json names $n, which is not in the config: ignored")
+        }
+    }
+    out
+}
+
+/// Pending cleanups from left_behind.json: a JSON list of `[host, job id]`. Hosts no longer in the
+/// config are dropped (nothing can reach them).
+fn load_cleanups(state_dir: str, cfg: lb.config.Config) -> std.BTreeSet<Left> needs { State } {
+    let out: std.BTreeSet<Left> = std.BTreeSet.new()
+    let bytes = std.sys.Fs.read("$state_dir/left_behind.json") ?? return out
+    let pairs: Vec<Vec<str>> = try { std.json.decode_bytes<Vec<Vec<str>>>(bytes)? } catch {
+        _ => {
+            warn("ignoring unreadable left_behind.json")
+            return out
+        }
+    }
+    for pair in pairs {
+        if pair.len() != 2 {
+            warn("ignoring unreadable left_behind.json")
+            return std.BTreeSet.new()
+        }
+        let host = pair[0]
+        let id = pair[1]
+        if cfg.hosts.find_index({ h => h.name == host }) is .Some(hi) {
+            out.insert(Left { id: id.clone(), hi })
+        } else {
+            warn("job $id left an attempt on $host, which is not in the config any more: nothing can stop it there")
+        }
+    }
+    out
+}
+
+/// Whether two sets of values are for the same names.
+fn same_names(a: lb.api.Secrets, b: lb.api.Secrets) -> bool {
+    if a.vars.len() != b.vars.len() { return false }
+    for k in a.vars.keys_view() { if !b.vars.contains(k) { return false } }
+    true
+}
+
+/// Read history.jsonl and jobs.json. `kept` are the `--secret` values the secret store kept from the
+/// last daemon; `secrets_lost` is the error for a job they lack.
+fn load_jobs(state_dir: str, mut inner: Inner, kept: Map<str, lb.api.Secrets>, secrets_lost: str) needs { State } {
+    let all = read_history(state_dir)
+    let finished: Set<str> = Set.new()
+    for j in all { finished.insert(j.id.clone()) }
+    // A job in both was saved in jobs.json before it finished.
+    for j in read_jobs(state_dir) { if !finished.contains(j.id) { all.push(j.clone()) } }
+    all.sort_by_key({ j => j.submitted_at })
+    // The first save writes history.jsonl whole: without the jobs that expired meanwhile, a line cut
+    // short or a job saved twice.
+    inner.history_rewrite = true
+    inner.dirty = true
+    for j in all {
+        let job = j.clone()
+        let id = job.id.clone()
+        let has_secrets = false
+        if job.spec.secrets is .Some(names) {
+            has_secrets = !names.vars.is_empty()
+            if has_secrets && !job.state.is_done() && kept.get_cloned(id) is .Some(values) {
+                if same_names(values, names) { inner.secrets.insert(id.clone(), values) }
+            }
+        }
+        let queue_it = false
+        if job.state is .Queued {
+            if has_secrets && !inner.secrets.contains(id) {
+                // Its --secret values weren't kept, so it can't run.
+                job.state = .Error
+                job.error_kind = .Some("secrets_lost")
+                job.error = .Some(secrets_lost.clone())
+                job.finished_at = .Some(lb.api.now_ms())
+                journal_error(job)
+            } else {
+                queue_it = true
+            }
+        } else if job.state is .Running {
+            // Its attempt may still be running on its host: `recover` picks it up there, or else runs
+            // the job again.
+            inner.interrupted.push(id.clone())
+        }
+        inner.submit_seq.insert(id.clone(), inner.next_seq)
+        inner.next_seq += 1
+        inner.order.push(id.clone())
+        inner.jobs.insert(id.clone(), job)
+        if queue_it { inner.enqueue(id) }
+    }
+}
+
+/// How many bytes of its command's output an attempt's log at `log` holds. `rt.offset` is saved every
+/// 2 s, so after a crash (no clean stop) it can be behind; while the command ran, the log held
+/// `rt.log_other` bytes that are not its output and then only output, which gives the exact count.
+/// That holds unless the log filled up: then output went to the tail file, which exists from the
+/// moment the log stops growing with it.
+fn output_in_log(rt: AttemptRt, log: str) -> u64 needs { std.sys.Fs } {
+    let .Some(other) = rt.log_other else { return rt.offset }
+    if exists(lb.joblog.tail_path(log)) { return rt.offset }
+    // Never behind what was saved: that would show output twice.
+    std.num.max(file_len(log).saturating_sub(other), rt.offset)
+}
+
+/// Read `attempts.json` for the jobs an earlier daemon left running, and hold their room on their
+/// hosts (they are still running there) until `recover` is done with them.
+fn load_attempts(state_dir: str, mut inner: Inner) needs { State } {
+    let saved: Map<str, AttemptRt> = Map.new()
+    if (try std.sys.Fs.read("$state_dir/attempts.json")) is .Ok(bytes) {
+        saved = std.json.decode_bytes<Map<str, AttemptRt>>(bytes) ?? Map.new()
+    }
+    let now = std.sys.Clock.now()
+    for id in inner.interrupted.clone() {
+        let rt = saved.get_cloned(id) ?? AttemptRt { offset: 0, since: lb.api.now_ms() }
+        rt.offset = output_in_log(rt, "$state_dir/logs/$id.log")
+        rt.log_other = .None
+        inner.attempts.insert(id.clone(), rt)
+        inner.stops.insert(id.clone(), StopOrder {})
+        let job = inner.jobs.get_cloned(id) ?? continue
+        if inner.host_index(job.host.clone() ?? "") is .Some(hi) { inner.hosts[hi].hold(job, now) }
+    }
+    inner.attempts_dirty = true
+}
+
+/// A daemon for `cfg` that keeps `--secret` values in `store` (and takes back the ones it holds), so
+/// they outlive it. Nothing runs yet: see [[serve]].
+pub fn Daemon.new(cfg: lb.config.Config, move store: Result<lb.secretstore.SecretStore, lb.secretstore.NoStore>) -> Daemon
+    needs { State, std.sys.Env, std.sys.Process } fails { lb.Fail } {
+    let loaded = try load(cfg, store)
+    match loaded {
+        .Err(e) => {
+            lb.secretstore.close(move store)
+            fail e
+        }
+        .Ok(l) => Daemon {
+            tools: cfg.probe_tools()
+            state_dir: l.state_dir.clone()
+            started_ms: lb.api.now_ms()
+            secret_store: move store
+            secrets_lost: l.secrets_lost.clone()
+            gates: gates(cfg.hosts.len())
+            inner: std.sync.Mutex.new(l.inner)
+            waiters: std.sync.Mutex.new(Vec.new_linear<Waiter>())
+            wake: std.sync.Channel.new<bool>(1)
+            seq: std.sync.Atomic.new(0u64)
+            disk: std.sync.Mutex.new<Option<DiskLook>>(.None)
+            snapshot_gc: std.sync.Mutex.new(SnapshotGc {})
+            attempts_io: std.sync.Mutex.new(0u64)
+            history_io: std.sync.Mutex.new(false)
+            kids: std.sync.Mutex.new<Set<u64>>(Set.new())
+            pool: Pool.new()
+            cfg: cfg.clone()
+        }
+    }
+}
+
+fn gates(n: u64) -> Vec<Gate> {
+    Vec.from_fn(n, { _ => Gate.new() })
+}
+
+struct Loaded { state_dir: str, secrets_lost: str, inner: Inner }
+
+/// Read the state dir of a daemon that is starting.
+fn load(cfg: lb.config.Config, store: Result<lb.secretstore.SecretStore, lb.secretstore.NoStore>) -> Loaded
+    needs { State, std.sys.Env, std.sys.Process } fails { lb.Fail } {
+    cfg.validate()?
+    let state_dir = cfg.state_path()
+    for n in ["logs", "mux", "snapshots", "out"] {
+        let dir = "$state_dir/$n"
+        std.sys.Fs.make_dir_all(dir) catch { e => fail lb.Fail.new(lb.transport.io_text(e)).context("cannot create $dir") }
+    }
+    make_state_private(state_dir)
+    // Tails of jobs a previous daemon was running: those jobs are over.
+    for e in list("$state_dir/logs") { if e.name.ends_with(".tail") { remove("$state_dir/logs/${e.name}") } }
+    // Read before anything is dispatched, so a drained host gets nothing.
+    let drained = load_drained(state_dir, cfg)
+    let hosts: Vec<HostRt> = []
+    for h in cfg.hosts {
+        let rt = HostRt.new(h.clone(), cfg.min_free_disk_mb)
+        if drained.contains(h.name) {
+            std.Log.log(.Info, "daemon", "${h.name} stays drained (`lb enable ${h.name}` to undo)")
+            rt.enabled = false
+        }
+        hosts.push(rt)
+    }
+    let inner = Inner { hosts, cleanups: load_cleanups(state_dir, cfg), drained }
+    let secrets_lost = "the daemon restarted before this job finished and its --secret values were not kept: ${lb.secretstore.lost_reason(store)}; submit it again"
+    load_jobs(state_dir, mut inner, lb.secretstore.load_kept(store), secrets_lost)
+    load_attempts(state_dir, mut inner)
+    Loaded { state_dir, secrets_lost, inner }
+}
+
+/// Give back what a stopped daemon holds.
+pub fn Daemon.release(move d: Daemon) needs { std.sys.Fs } {
+    let Daemon { secret_store, inner, waiters, wake, disk, snapshot_gc, attempts_io, history_io, kids, pool, .. } = move d
+    lb.secretstore.close(move secret_store)
+    let _ = std.sync.Mutex.into_inner(move inner)
+    for w in move std.sync.Mutex.into_inner(move waiters) {
+        let Waiter { tx, .. } = move w
+        std.sync.Sink.release(move tx)
+    }
+    std.sync.Channel.release(move wake)
+    let _ = std.sync.Mutex.into_inner(move disk)
+    let _ = std.sync.Mutex.into_inner(move snapshot_gc)
+    let _ = std.sync.Mutex.into_inner(move attempts_io)
+    let _ = std.sync.Mutex.into_inner(move history_io)
+    let _ = std.sync.Mutex.into_inner(move kids)
+    Pool.release(move pool)
+}

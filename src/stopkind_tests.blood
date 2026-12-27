@@ -1,0 +1,54 @@
+namespace lb.stopkind
+
+test "finds the unit in the cgroup" {
+    let v2 = "0::/user.slice/user-1001.slice/user@1001.service/app.slice/loadbearer.service\n"
+    assert unit_from_cgroup(v2) == .Some("loadbearer.service")
+    let v1 = "12:memory:/user.slice\n1:name=systemd:/user.slice/user-1001.slice/user@1001.service/app.slice/run-u7.service\n"
+    assert unit_from_cgroup(v1) == .Some("run-u7.service")
+    // A terminal: a session scope, not a service.
+    assert unit_from_cgroup("0::/user.slice/user-1001.slice/session-4.scope\n") is .None
+    assert unit_from_cgroup("") is .None
+    // Odd lines don't stop the daemon.
+    for odd in ["0::", "0::/", "0::/.service", "0::/a//", ":name=systemd:"] { assert unit_from_cgroup(odd) is .None }
+}
+
+test "reads the job type" {
+    let out = "1263126 lb-scratch.service restart running\n77 other.service stop waiting\n"
+    assert job_type(out, "lb-scratch.service") == .Some("restart")
+    assert job_type(out, "other.service") == .Some("stop")
+    assert job_type(out, "loadbearer.service") is .None
+    assert job_type("", "loadbearer.service") is .None
+}
+
+test "only a plain stop stops jobs" {
+    assert decide(.Some("restart"), .None).0 == .Restart
+    assert decide(.Some("try-restart"), .None).0 == .Restart
+    assert decide(.Some("stop"), .Some("running")).0 == .Stop
+    assert decide(.Some("stop"), .Some("degraded")).0 == .Stop
+    assert decide(.Some("stop"), .None).0 == .Stop
+    assert decide(.Some("stop"), .Some("stopping")).0 == .Restart
+    assert decide(.None, .None).0 == .Restart
+    assert decide(.Some("start"), .None).0 == .Restart
+}
+
+test "a command that hangs or is missing gives nothing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("lb-stopkind")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let slow = dir.join("slow")?
+        std.sys.write_text(slow, "#!/bin/sh\necho early\nexec sleep 30\n")?
+        let quick = dir.join("quick")?
+        std.sys.write_text(quick, "#!/bin/sh\necho \"$$@\"\nexit 3\n")?
+        for p in [slow.clone(), quick.clone()] {
+            let fd = std.sys.Fs.open(p, .Read)?
+            defer std.sys.close_quiet(move fd)
+            std.sys.set_file_mode(fd, 0o700)?
+        }
+        let t0 = std.sys.Clock.now()
+        assert run_within(slow, [], 300_000_000) is .None
+        assert std.sys.Clock.now() - t0 < 10_000_000_000
+        // The exit status doesn't matter, the output does.
+        assert run_within(quick, ["is-system-running"], 10_000_000_000) == .Some("--user is-system-running\n")
+        assert run_within("/nonexistent/systemctl", [], 300_000_000) is .None
+    }
+}

@@ -1,0 +1,591 @@
+/// Picking running jobs up again: after a dropped connection, and after a restart of the daemon. And
+/// the other side of it: shutting down so that the next daemon can.
+namespace lb.daemon
+
+/// How long before the end of a restart's grace the jobs still in their setup are let go.
+const SETUP_MARGIN: u64 = 5 * SEC
+
+/// Note how picking up a job from the last daemon went. Only a job still waiting to be picked up
+/// changes: once found or run again, it stays so.
+fn Daemon.mark_recovery(d: Daemon, id: str, state: lb.api.RecoverState) {
+    d.inner.with({ mut inner =>
+        if inner.recovery.get_cloned(id) is .Some(was) {
+            if was is .Pending | .Unreachable { inner.recovery.insert(id.clone(), state) }
+        }
+    })
+}
+
+/// Set how picking up `id` went, for a job the last daemon left running.
+fn Inner.set_recovery(mut inner: Inner, id: str, state: lb.api.RecoverState) {
+    if inner.recovery.contains(id) { inner.recovery.insert(id.clone(), state) }
+}
+
+/// A job that was running when the last daemon stopped: pick it up on its host (follow the rest of its
+/// output and get its exit code). If nothing of it is left there, kill what may remain and run it again
+/// (without using a retry, up to `FREE_RESTART_RERUNS` times). While the host can't be reached the job
+/// waits for it, since it may still be running there.
+fn recover(d: Daemon, id: str) needs { World } {
+    let found: Option<(Option<u64>, str)> = d.inner.with({ mut inner =>
+        let .Some(job) = inner.jobs.get_cloned(id) else { return .None }
+        let host = job.host.clone() ?? ""
+        d.event_locked(mut inner, id, host, .Info, "the daemon restarted during attempt ${job.attempts} on $host; picking the job up there")
+        .Some((if inner.stops.contains(id) { inner.host_index(host) } else { .None }, host))
+    })
+    let .Some((at, host)) = found else { return }
+    d.news(id)
+    let .Some(hi) = at else {
+        d.event(id, host, .Warn, "host ${lb.debug_str(host)} is no longer configured; cannot pick the job up or stop it there")
+        rerun_after_restart(d, id, .None, false)
+        return
+    }
+    attach(d, id, hi, Follow { restart: true, pause: first_pause(d) })
+}
+
+fn max_pause(d: Daemon) -> u64 { d.cfg.probe_interval_secs.saturating_mul(SEC) }
+fn first_pause(d: Daemon) -> u64 { std.num.min(SEC, max_pause(d)) }
+
+/// The connection a running attempt was followed on dropped (a Wi-Fi blip, a laptop that slept, a
+/// worker that died): the job most likely still runs on its host. Mark the host suspect and pick the
+/// job up there again, for up to `reconnect_secs`.
+fn reconnect(d: Daemon, id: str, hi: u64, o: Outcome) needs { World } {
+    let host = d.cfg.hosts[hi].name.clone()
+    let msg = lost_msg(host, o)
+    d.inner.with({ mut inner =>
+        d.lose(mut inner, hi, msg)
+        if inner.jobs.get_cloned(id) is .Some(job) {
+            job.reconnecting_since = .Some(lb.api.now_ms())
+            inner.jobs.insert(id.clone(), job)
+            inner.dirty = true
+        }
+        d.event_locked(mut inner, id, host, .Warn, "$msg; the job may still be running there: reconnecting for up to ${d.cfg.reconnect_secs}s (`lb cancel $id` gives up on it)")
+    })
+    d.news(id)
+    d.spawn(.Probe { hi })
+    let give_up_at = std.sys.Clock.now().saturating_add(d.cfg.reconnect_secs.saturating_mul(SEC))
+    attach(d, id, hi, Follow { restart: false, last: .Some(o.clone()), give_up_at: .Some(give_up_at), pause: first_pause(d) })
+}
+
+/// Follow a running attempt on host `hi` again through the worker's `attach` op, until it ends. While
+/// the host can't be reached, [[followed]] tries again with backoff (up to every
+/// `probe_interval_secs`); `lb cancel` and `--timeout` still end the job meanwhile. After a dropped
+/// connection, it gives up once the host has been unreachable for `reconnect_secs` and runs the job
+/// again (a lost connection).
+fn attach(d: Daemon, id: str, hi: u64, f: Follow) needs { World } {
+    let (known, saved, order) = d.inner.with({ mut inner =>
+        (inner.jobs.get_cloned(id), inner.attempts.get_cloned(id), inner.stops.get_cloned(id) ?? StopOrder {})
+    })
+    let .Some(job) = known else { return }
+    // A cancel (or the daemon stopping) that came while no worker was watching.
+    if order.stop is .Some(stop) {
+        give_up(d, id, hi, stop, job.spec.timeout_secs)
+        return
+    }
+    let rt = saved ?? AttemptRt { offset: 0, since: lb.api.now_ms() }
+    let line = lb.script.attach_line(id, rt.offset, job.spec.out, lb.outfiles.MAX_OUT)
+    d.spawn_worker(hi, .Some(Assignment {
+        job_id: id.clone()
+        line: line.clone()
+        push_line: line
+        timeout_secs: job.spec.timeout_secs
+        timeout_at: timeout_at(rt, job)
+        offset: rt.offset
+        follow: .Some(f.clone())
+        ready: true
+    }))
+}
+
+/// When a job that started earlier (maybe under another daemon) runs into its `--timeout`.
+fn timeout_at(rt: AttemptRt, job: lb.api.Job) -> Option<u64> needs { std.sys.Clock } {
+    let .Some(secs) = job.spec.timeout_secs else { return .None }
+    let left_ms = rt.since.saturating_add(secs.saturating_mul(1000)).saturating_sub(lb.api.now_ms())
+    .Some(std.sys.Clock.now().saturating_add(left_ms.saturating_mul(1_000_000)))
+}
+
+/// What to do after a try to follow an attempt that didn't see it end.
+fn followed(d: Daemon, id: str, hi: u64, move f: Follow, o: Outcome) needs { World } {
+    let host = d.cfg.hosts[hi].name.clone()
+    let (known, saved) = d.inner.with({ mut inner => (inner.jobs.get_cloned(id), inner.attempts.get_cloned(id)) })
+    let .Some(job) = known else { return }
+    if o.gone {
+        if f.last is .None {
+            d.event(id, host, .Info, "nothing of attempt ${job.attempts} is left on $host to pick up")
+            rerun_after_restart(d, id, .Some(hi), false)
+        } else {
+            // A lost connection after all: run it again.
+            finish_attempt(d, id, hi, Outcome { ran: true, ..o.clone() })
+        }
+        return
+    }
+    // The host can't be reached, or the connection dropped again while we followed the job: it may well
+    // still be running.
+    if o.ran {
+        // It followed the job again just now: the window starts again.
+        f.waiting = false
+        f.pause = first_pause(d)
+        if f.give_up_at is .Some(_) {
+            f.give_up_at = .Some(std.sys.Clock.now().saturating_add(d.cfg.reconnect_secs.saturating_mul(SEC)))
+        }
+        if f.restart { d.host_reached(id) }
+    }
+    if f.restart {
+        // After a restart the window counts from the first failed try, across restarts.
+        let left_ms = d.host_unreachable(id).saturating_sub(lb.api.now_ms())
+        f.give_up_at = .Some(std.sys.Clock.now().saturating_add(left_ms.saturating_mul(1_000_000)))
+    }
+    if !f.waiting {
+        f.waiting = true
+        d.mark_recovery(id, .Unreachable)
+        let last = lb.transport.last_line(o.stderr.trim())
+        let why = if last.is_empty() { "exit ${fmt_code(o.transport_code)}" } else { last }
+        let until = if f.give_up_at is .Some(end) {
+            "for up to ${fmt_span(end.saturating_sub(std.sys.Clock.now()) / SEC)}, then it runs again elsewhere"
+        } else { "until it answers, at least every ${max_pause(d) / SEC}s" }
+        d.event(id, host, .Warn, "cannot reach $host to pick the job up ($why); trying again $until (`lb cancel $id` gives up on it)")
+    }
+    let until_ms: Option<u64> = .None
+    if f.give_up_at is .Some(end) { until_ms = .Some(lb.api.now_ms() + end.saturating_sub(std.sys.Clock.now()) / 1_000_000) }
+    d.set_reconnecting(id, until_ms)
+    if f.last is .Some(_) { f.last = .Some(o.clone()) }
+    if f.give_up_at is .Some(end) && std.sys.Clock.now() >= end {
+        if f.restart {
+            d.event(id, host, .Warn, "$host stayed unreachable for ${fmt_span(d.cfg.unreachable_grace_secs)} after the daemon restarted; giving up on attempt ${job.attempts} there")
+            rerun_after_restart(d, id, .Some(hi), true)
+        } else {
+            d.event(id, host, .Warn, "$host stayed unreachable for ${d.cfg.reconnect_secs}s; giving up on attempt ${job.attempts} there")
+            // A lost connection: run it again (if it may), and kill what is left there once the host is
+            // back.
+            finish_attempt(d, id, hi, Outcome { ran: true, ..o.clone() })
+        }
+        return
+    }
+    let wake = std.sys.Clock.now().saturating_add(f.pause)
+    if f.give_up_at is .Some(end) { wake = std.num.min(wake, end) }
+    let limit = timeout_at(saved ?? AttemptRt { offset: 0, since: lb.api.now_ms() }, job) ?? std.u64.MAX
+    if d.wait_for_order(id, wake, limit) is .Some(stop) {
+        give_up(d, id, hi, stop, job.spec.timeout_secs)
+        return
+    }
+    f.pause = std.num.min(f.pause.saturating_mul(2), max_pause(d))
+    attach(d, id, hi, f)
+}
+
+/// Wait until `wake` for an order to stop a job, or for its timeout at `limit`.
+fn Daemon.wait_for_order(d: Daemon, id: str, wake: u64, limit: u64) -> Option<Stop> needs { std.sys.Clock } {
+    let bell = d.listen("s:$id")
+    let stop: Option<Stop> = .None
+    loop {
+        bell.clear()
+        let order = d.inner.with({ mut inner => inner.stops.get_cloned(id) ?? StopOrder {} })
+        stop = order.stop
+        let now = std.sys.Clock.now()
+        if stop is .None && now >= limit { stop = .Some(.Timeout) }
+        if stop is .Some(_) || now >= wake { break }
+        let _ = bell.wait(std.num.min(wake, limit) - now)
+    }
+    d.unlisten(move bell)
+    stop
+}
+
+/// A cancel, `--timeout` or the daemon stopping while the job's host can't be reached. The job ends
+/// (or, when the daemon stops, stays `running` for the next daemon); what is left of it on the host is
+/// killed once the host is back.
+fn give_up(d: Daemon, id: str, hi: u64, stop: Stop, timeout: Option<u64>) needs { World } {
+    match stop {
+        .Timeout => d.event(id, d.cfg.hosts[hi].name, .Warn, "timed out after ${timeout ?? 0}s")
+        .Cancel => d.note(id, "[lb] cancel requested\n")
+        .Detach => {}
+    }
+    finish_attempt(d, id, hi, Outcome { stop: .Some(stop), ran: true })
+}
+
+/// Show the job as reconnecting (`lb status`), and when (unix ms) the daemon gives up on its host.
+fn Daemon.set_reconnecting(d: Daemon, id: str, until: Option<u64>) needs { State } {
+    let news: bool = d.inner.with({ mut inner =>
+        let .Some(job) = inner.jobs.get_cloned(id) else { return false }
+        if job.state != .Running { return false }
+        // Recomputed each try; only a real change is news.
+        let moved = job.reconnecting_until is .Some(_) != (until is .Some(_))
+        if job.reconnecting_until is .Some(a) && until is .Some(b) { moved = std.num.max(a, b) - std.num.min(a, b) > 1000 }
+        if job.reconnecting_since is .Some(_) && !moved { return false }
+        if job.reconnecting_since is .None { job.reconnecting_since = .Some(lb.api.now_ms()) }
+        job.reconnecting_until = until
+        inner.jobs.insert(id.clone(), job)
+        inner.dirty = true
+        true
+    })
+    if news { d.news(id) }
+}
+
+/// After a restart, the job's host answered: its grace for an unreachable host starts again the next
+/// time it can't be reached.
+fn Daemon.host_reached(d: Daemon, id: str) {
+    d.inner.with({ mut inner =>
+        let .Some(rt) = inner.attempts.get_cloned(id) else { return }
+        if rt.unreachable_since is .Some(_) {
+            inner.attempts.insert(id.clone(), AttemptRt { unreachable_since: .None, ..rt })
+            inner.attempts_dirty = true
+        }
+    })
+}
+
+/// After a restart, the job's host can't be reached: note since when, and return when (unix ms) the
+/// daemon gives up on the host.
+fn Daemon.host_unreachable(d: Daemon, id: str) -> u64 needs { std.sys.Clock } {
+    let now = lb.api.now_ms()
+    let since: u64 = d.inner.with({ mut inner =>
+        let .Some(rt) = inner.attempts.get_cloned(id) else { return now }
+        if rt.unreachable_since is .Some(t) { return t }
+        inner.attempts.insert(id.clone(), AttemptRt { unreachable_since: .Some(now), ..rt })
+        inner.attempts_dirty = true
+        now
+    })
+    since.saturating_add(d.cfg.unreachable_grace_secs.saturating_mul(1000))
+}
+
+/// A worker reached the job's host again.
+fn reconnected(d: Daemon, id: str) {
+    let news: bool = d.inner.with({ mut inner =>
+        let .Some(job) = inner.jobs.get_cloned(id) else { return false }
+        if job.reconnecting_since is .None && job.reconnecting_until is .None { return false }
+        job.reconnecting_until = .None
+        job.reconnecting_since = .None
+        inner.jobs.insert(id.clone(), job)
+        inner.dirty = true
+        true
+    })
+    if news { d.news(id) }
+}
+
+/// A span of seconds for people: `45s`, `30m`, `1h30m`, `2d3h`.
+fn fmt_span(secs: u64) -> str {
+    let d = secs / 86400
+    let h = secs / 3600 % 24
+    let m = secs / 60 % 60
+    let s = secs % 60
+    if d > 0 { return if h > 0 { "${d}d${h}h" } else { "${d}d" } }
+    if h > 0 { return if m > 0 { "${h}h${m}m" } else { "${h}h" } }
+    if m > 0 { return if s > 0 { "${m}m${s}s" } else { "${m}m" } }
+    "${s}s"
+}
+
+// ---------- what lost attempts leave behind ----------
+
+/// Kill what is left of an attempt on host `hi` in the background, now or once the host answers, and
+/// delete its files there. The job can't go back to that host until then. Saved in left_behind.json, so
+/// a daemon that stops first leaves it to the next one.
+fn cleanup_later(d: Daemon, hi: u64, id: str) needs { State } {
+    let left = Left { id: id.clone(), hi }
+    let added: bool = d.inner.with({ mut inner =>
+        let new = inner.cleanups.insert(left.clone())
+        if new { save_cleanups(d.state_dir, inner) }
+        new
+    })
+    // Otherwise one is already on its way.
+    if added { d.spawn(.Cleanup { left }) }
+}
+
+fn clean_up(d: Daemon, left: Left) needs { World } {
+    if !stop_left_behind(d, left.id, left.hi) { return }
+    d.inner.with({ mut inner =>
+        inner.cleanups.remove(left)
+        save_cleanups(d.state_dir, inner)
+    })
+    d.wake_up()
+}
+
+/// Kill what is left of a job's attempt on a host and delete its run files and work dir (and its cancel
+/// flag), retrying while the host can't be reached. Returns false if the daemon stops first.
+fn stop_left_behind(d: Daemon, id: str, hi: u64) -> bool needs { World } {
+    let host = d.cfg.hosts[hi].clone()
+    let script = lb.script.discard_script(host.os, host.base(), id)
+    let waiting = false
+    loop {
+        let why = ""
+        match try ctl_script(d, hi, script, CTL_TIMEOUT) {
+            .Ok(o) => {
+                if o.stdout.contains("lb-discard-done") {
+                    let kill = "lb-cancel done"
+                    for l in o.stdout.lines() { if l.starts_with("lb-cancel ") { kill = l.clone(); break } }
+                    d.note_if_known(id, "[lb] $kill on ${host.name}; deleted the attempt's files there\n")
+                    return true
+                }
+                why = lb.transport.last_line(o.stderr.trim())
+            }
+            .Err(e) => why = e.msg.clone()
+        }
+        if !waiting {
+            waiting = true
+            let reason = "cannot reach ${host.name} to stop what is left of the job ($why); retrying"
+            let attempt: u32 = d.inner.with({ mut inner => if inner.jobs.get_view(id) is .Some(j) { j.attempts } else { 0 } })
+            journal(.Warn, id, host.name, attempt, reason)
+            d.note_if_known(id, "[lb] $reason\n")
+        }
+        let end = std.sys.Clock.now().saturating_add(max_pause(d))
+        loop {
+            if d.is_stopping() { return false }
+            let now = std.sys.Clock.now()
+            if now >= end { break }
+            std.time.sleep(std.time.nanos(std.num.min(end - now, LOOK_EVERY)))
+        }
+    }
+}
+
+/// [[Daemon.note]], unless the job is gone from the daemon (no log to write to).
+fn Daemon.note_if_known(d: Daemon, id: str, text: str) needs { State } {
+    let known: bool = d.inner.with({ mut inner => inner.jobs.contains(id) })
+    if known { d.note(id, text) }
+}
+
+// ---------- running it again ----------
+
+/// Why a job interrupted by a daemon restart can't run again, if it can't: `(error_kind, error)`.
+fn restart_blocker(job: lb.api.Job, secrets_kept: bool, secrets_lost: str, default_retries: u32) -> Option<(str, str)> {
+    if job.spec.secrets is .Some(s) {
+        // Its --secret values were never written down.
+        if !s.vars.is_empty() && !secrets_kept { return .Some(("secrets_lost", secrets_lost.clone())) }
+    }
+    if may_retry(job, default_retries) { return .None }
+    let most = lb.api.FREE_RESTART_RERUNS
+    let tail = if (job.restart_reruns ?? 0) >= most { " (it already ran again $most times after restarts without using one)" } else { "" }
+    .Some(("daemon_restart", "the daemon restarted during attempt ${job.attempts} and the job has no retries left$tail"))
+}
+
+/// A job the daemon could not pick up after a restart: stop whatever is left of its attempt on host
+/// `at` (if it is still configured), free its room there, and queue it again, unless it has no retries
+/// left or lost its `--secret` values, or was cancelled meanwhile. The first `FREE_RESTART_RERUNS` such
+/// reruns of a job don't use a retry.
+///
+/// `unreachable`: the host stayed out of reach for `unreachable_grace_secs`. The attempt may still run
+/// there, so it is killed once the host is back ([[cleanup_later]]), and this rerun uses a retry, like a
+/// lost connection.
+fn rerun_after_restart(d: Daemon, id: str, at: Option<u64>, unreachable: bool) needs { World } {
+    if at is .Some(hi) {
+        // The host answered just now; a failure here leaves at most a stray process, which the attempt's
+        // own end would kill anyway.
+        if !unreachable { kill_remains(d, id, hi) }
+    }
+    let queued: Option<bool> = d.inner.with({ mut inner => d.rerun_locked(mut inner, id, at, unreachable) })
+    if queued is .None { return }
+    if queued is .Some(true) { d.news(id) }
+    if at is .Some(hi) { if unreachable { cleanup_later(d, hi, id) } }
+    d.wake_up()
+}
+
+fn kill_remains(d: Daemon, id: str, hi: u64) needs { World } {
+    let host = d.cfg.hosts[hi].clone()
+    match try ctl_script(d, hi, lb.script.cancel_script(host.os, host.base(), id, false), CTL_TIMEOUT) {
+        .Ok(o) => if o.stdout.contains("lb-cancel ") {
+            d.note(id, "[lb] ${o.stdout.trim()} on ${host.name}\n")
+        } else {
+            d.event(id, host.name, .Warn, "cleanup on ${host.name} failed: ${lb.transport.last_line(o.stderr.trim())}")
+        }
+        .Err(e) => d.event(id, host.name, .Warn, "cleanup on ${host.name} failed: ${e.msg}")
+    }
+}
+
+/// `.None` when there is nothing to do any more; otherwise whether the job changed.
+fn Daemon.rerun_locked(d: Daemon, mut inner: Inner, id: str, at: Option<u64>, unreachable: bool) -> Option<bool> needs { State } {
+    // Still `running` in jobs.json: the next daemon tries again.
+    if inner.stopping { return .None }
+    inner.interrupted.retain({ i => i != id })
+    inner.stops.remove(id)
+    let in_setup = false
+    if inner.attempts.remove(id) is .Some(rt) { in_setup = rt.in_setup ?? false }
+    inner.attempts_dirty = true
+    let .Some(job) = inner.jobs.get_cloned(id) else { return .None }
+    job.reconnecting_since = .None
+    job.reconnecting_until = .None
+    // Its command never ran; this attempt doesn't count.
+    if in_setup { job.attempts = job.attempts.saturating_sub(1) }
+    let attempt = job.attempts
+    let host: Option<str> = .None
+    if at is .Some(hi) {
+        inner.hosts[hi].release(job)
+        host = .Some(d.cfg.hosts[hi].name.clone())
+    }
+    if job.state != .Running {
+        // Cancelled meanwhile.
+        inner.jobs.insert(id.clone(), job)
+        inner.set_recovery(id, .Lost)
+        return .Some(false)
+    }
+    let left_on: Option<str> = if unreachable { host.clone() } else { .None }
+    let reruns = job.restart_reruns ?? 0
+    let most = lb.api.FREE_RESTART_RERUNS
+    // The job didn't fail; the daemon just wasn't there to see what happened to it. Up to
+    // FREE_RESTART_RERUNS such reruns don't use a retry (one in setup never counted). Giving up on an
+    // unreachable host is different: the attempt may well still be running there.
+    let free = !in_setup && left_on is .None && reruns < most
+    if free { job.restart_reruns = .Some(reruns + 1) }
+    let blocker = restart_blocker(job, inner.secrets.contains(id), d.secrets_lost, d.cfg.max_retries)
+    if blocker is .Some(b) {
+        let (kind, why) = b
+        if left_on is .Some(h) && kind == "daemon_restart" {
+            kind = "host_unreachable"
+            why = "$h could not be reached for ${fmt_span(d.cfg.unreachable_grace_secs)} after the daemon restarted, and the job has no retries left; what is left of attempt $attempt there is stopped once $h is back"
+        }
+        // It doesn't run again.
+        if free { job.restart_reruns = if reruns > 0 { .Some(reruns) } else { .None } }
+        job.state = .Error
+        job.error_kind = .Some(kind)
+        job.error = .Some(why.clone())
+        job.finished_at = .Some(lb.api.now_ms())
+        journal_error(job)
+        inner.jobs.insert(id.clone(), job)
+        inner.set_recovery(id, .Lost)
+        d.note_locked(mut inner, id, "[lb] $why\n")
+        inner.dirty = true
+        return .Some(true)
+    }
+    job.state = .Queued
+    inner.jobs.insert(id.clone(), job)
+    inner.enqueue(id)
+    let reason = if left_on is .Some(h) {
+        "requeued, using a retry; what is left of attempt $attempt on $h is stopped once $h is back, and the job doesn't run there before that"
+    } else if in_setup {
+        "requeued after the daemon restart"
+    } else if free {
+        "requeued after the daemon restart; this rerun doesn't use one of the job's retries (${reruns + 1} of $most)"
+    } else {
+        "requeued after the daemon restart; the job already ran again $most times after restarts, so this rerun uses a retry"
+    }
+    let level: std.log.Level = if free || in_setup && left_on is .None { .Info } else { .Warn }
+    inner.set_recovery(id, .Rerun)
+    // Its host is the one the job last ran on, if any.
+    d.event_locked(mut inner, id, host ?? "-", level, reason)
+    inner.dirty = true
+    .Some(true)
+}
+
+// ---------- shutting down ----------
+
+/// Stop: start nothing new, and stop following the running jobs. For a restart they keep running on
+/// their hosts, and jobs.json and attempts.json are saved for the next daemon to pick them up where this
+/// one left them. A job still in its setup (cloning, receiving its snapshot) gets until [[SETUP_MARGIN]]
+/// before the end of `grace` to finish it and start its command; past that it is left there and runs
+/// again, without using a retry.
+pub fn Daemon.shutdown(d: Daemon, how: Shutdown, grace: u64) needs { World, std.tasks.Tasks } {
+    let deadline = std.sys.Clock.now() + grace
+    let bell = d.listen("any")
+    let running: Vec<str> = d.inner.with({ mut inner =>
+        inner.stopping = true
+        inner.stop_jobs = how == .Stop
+        // A real stop would kill the job right after its setup.
+        if how == .Restart { inner.setup_deadline = .Some(deadline.saturating_sub(SETUP_MARGIN)) }
+        // Idle workers delete their dirs and exit.
+        for hi in 0..inner.hosts.len() { d.drop_idle(mut inner, hi) }
+        let ids: Vec<str> = []
+        for id in inner.stops.keys_view() { ids.push(id.clone()) }
+        for id in ids { d.order_stop(mut inner, id, .Detach) }
+        ids
+    })
+    if !running.is_empty() && how == .Restart {
+        std.Log.log(.Info, "daemon", "leaving the running jobs running for the next daemon", [.Uint("jobs", running.len())])
+    }
+    loop {
+        bell.clear()
+        let left: u64 = d.inner.with({ mut inner =>
+            let n: u64 = 0
+            for id in running { if inner.stops.contains(id) { n += 1 } }
+            n
+        })
+        if left == 0 { break }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            std.Log.log(.Warn, "daemon", "jobs not yet let go of at exit", [.Uint("jobs", left)])
+            break
+        }
+        let _ = bell.wait(deadline - now)
+    }
+    d.unlisten(move bell)
+    if how == .Stop { stop_left_running(d, running, deadline) }
+    d.flush()
+    d.inner.with({ mut inner => inner.stopped = true })
+}
+
+/// For a real stop: kill each job that is still running on its host and queue it again, without using a
+/// retry. A job whose host doesn't confirm the kill before `deadline` stays `running`, so the next
+/// daemon picks it up as after a restart.
+fn stop_left_running(d: Daemon, ids: Vec<str>, deadline: u64) needs { World, std.tasks.Tasks } {
+    let targets: Vec<(str, u64)> = d.inner.with({ mut inner =>
+        let out: Vec<(str, u64)> = []
+        for id in ids {
+            let .Some(job) = inner.jobs.get_view(id) else { continue }
+            if job.state != .Running { continue }
+            if inner.host_index(job.host.clone() ?? "") is .Some(hi) { out.push((id.clone(), hi)) }
+        }
+        out
+    })
+    if targets.is_empty() { return }
+    std.Log.log(.Info, "daemon", "stopping the running jobs", [.Uint("jobs", targets.len())])
+    // Each host gets at least a few seconds: the kill itself waits up to 5 s for the job to end.
+    let until = std.sys.Clock.now() + std.num.max(deadline.saturating_sub(std.sys.Clock.now()), 8 * SEC)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for (id, hi) in targets { tasks.push_linear(fork { stop_left(d, id, hi, until) }) }
+        for t in move tasks { std.tasks.Task.join_ok(move t) }
+    }
+}
+
+fn stop_left(d: Daemon, id: str, hi: u64, until: u64) needs { World } {
+    let host = d.cfg.hosts[hi].clone()
+    let script = lb.script.cancel_script(host.os, host.base(), id, false)
+    let why = "timed out"
+    let left = until.saturating_sub(std.sys.Clock.now())
+    if d.gates[hi].ctl.acquire_timeout(1, std.time.nanos(left)) {
+        defer d.gates[hi].ctl.release(1)
+        let res = try {
+            warm(d, hi, .Control)?
+            lb.transport.run_script(host, d.mux_dir(), script, std.time.nanos(until.saturating_sub(std.sys.Clock.now())))?
+        }
+        match res {
+            .Ok(o) => {
+                if o.stdout.contains("lb-cancel ") {
+                    d.note(id, "[lb] ${o.stdout.trim()} on ${host.name}\n")
+                    d.requeue_stopped(id)
+                    return
+                }
+                why = lb.transport.last_line(o.stderr.trim())
+            }
+            .Err(e) => if !e.msg.starts_with("timed out after ") { why = e.msg.clone() }
+        }
+    }
+    d.event(id, host.name, .Warn, "cannot stop the job on ${host.name} ($why); it keeps running there and the daemon picks it up when it is back")
+}
+
+/// A job a real stop killed: queue it again. The stop was planned, so the attempt doesn't count against
+/// its retries. Its `--secret` values don't outlive a stop, so a job with any fails instead.
+fn Daemon.requeue_stopped(d: Daemon, id: str) needs { State } {
+    d.inner.with({ mut inner =>
+        inner.attempts.remove(id)
+        inner.attempts_dirty = true
+        let .Some(job) = inner.jobs.get_cloned(id) else { return }
+        if job.state != .Running { return }
+        job.attempts = job.attempts.saturating_sub(1)
+        job.exit_code = .None
+        let has_secrets = if job.spec.secrets is .Some(s) { !s.vars.is_empty() } else { false }
+        let note = "[lb] the daemon was stopped; the job is queued again and runs when the daemon is back\n"
+        if has_secrets {
+            let why = "the daemon was stopped while the job ran, and --secret values don't outlive a stop (only a restart); submit it again"
+            job.state = .Error
+            job.error_kind = .Some("secrets_lost")
+            job.error = .Some(why.clone())
+            job.finished_at = .Some(lb.api.now_ms())
+            journal_error(job)
+            note = "[lb] $why\n"
+        } else {
+            job.state = .Queued
+        }
+        inner.jobs.insert(id.clone(), job)
+        if !has_secrets { inner.enqueue(id) }
+        d.note_locked(mut inner, id, note)
+        inner.dirty = true
+    })
+    d.news(id)
+}
+
+/// Kill the transports that are still open: the daemon is about to exit. What was let go of goes on.
+fn Daemon.kill_transports(d: Daemon) needs { std.sys.Process } {
+    let pids: Vec<u64> = d.kids.with({ mut k => k.items_view().to_vec() })
+    for pid in pids { std.sys.Process.kill(pid, 9) ?? () }
+}

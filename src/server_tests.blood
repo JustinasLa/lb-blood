@@ -1,0 +1,28 @@
+namespace lb.server
+
+test "the Host header must be local without DNS" {
+    assert local_host_header(.None)
+    for ok in ["127.0.0.1:7878", "127.0.0.1", "localhost:7878", "LocalHost", "[::1]:7878", "[::1]", "100.64.1.2:7878"] {
+        assert local_host_header(.Some(ok.clone()))
+    }
+    for bad in ["evil.example:7878", "evil.example", "localhost.evil.example:7878", "127.0.0.1.nip.io:7878", "[::1]x", "[::1", "", "?"] {
+        assert !local_host_header(.Some(bad.clone()))
+    }
+}
+
+test "tokens are compared whole" {
+    assert token_eq(b"abc", b"abc")
+    assert !token_eq(b"abc", b"abd")
+    assert !token_eq(b"ab", b"abc")
+}
+
+test "routes and their methods" {
+    assert allowed(["jobs"]) == "POST,GET,HEAD"
+    assert allowed(["jobs", "batch"]) == "POST"
+    assert allowed(["jobs", "x"]) == "GET,HEAD"
+    assert allowed(["jobs", ""]) == ""
+    assert allowed(["jobs", "x", "out"]) == "GET,HEAD,DELETE"
+    assert allowed(["hosts", "x", "drain"]) == "POST"
+    assert allowed(["hosts", "x", "log"]) == ""
+    assert allowed([]) == ""
+}

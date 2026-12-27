@@ -1,0 +1,867 @@
+/// Workers: the sessions that run jobs on a host, and what an attempt's end means for its job.
+namespace lb.daemon
+
+const WORKER_READY: u64 = 30 * SEC
+/// How long a worker may take to answer a ping. A shell that only reads its input once stdin closes
+/// never does.
+const WORKER_PONG: u64 = 6 * SEC
+/// Pause before that ping, so the worker is already waiting on an empty stdin when it arrives, as it
+/// will be for later jobs.
+const PING_SETTLE: u64 = 300_000_000
+/// How long a worker sits idle before it deletes what its jobs left.
+const GC_AFTER_IDLE: u64 = 200_000_000
+/// How long a worker over `warm_sessions` waits for another job.
+const IDLE_TTL: u64 = 60 * SEC
+/// How long a worker may take to exit once its stdin is closed.
+const WORKER_EXIT: u64 = 10 * SEC
+/// How long a cancelled job's session may go on before it is cut.
+const KILL_GRACE: u64 = 30 * SEC
+/// How often a worker looks for a cancel or a job while its session is quiet.
+const SLICE: u64 = 100_000_000
+/// How long a control connection found alive counts as alive.
+const WARM_TTL: u64 = 10 * SEC
+const CTL_TIMEOUT: u64 = 30 * SEC
+
+fn debug(msg: str, fields: [std.log.Field]) needs { std.Log } { std.Log.log(.Debug, "daemon", msg, fields) }
+
+/// One line in the daemon's journal about a job. Only for the unusual (not each start or success), so
+/// a busy daemon's journal stays readable.
+fn journal(level: std.log.Level, id: str, host: str, attempt: u32, reason: str) needs { std.Log } {
+    std.Log.log(level, "daemon", "job event", [
+        .Str("job", id), .Str("host", host), .Uint("attempt", attempt.to_u64()), .Str("reason", lb.debug_str(reason)),
+    ])
+}
+
+/// A job just ended in `error`: say so in the journal, with why.
+fn journal_error(job: lb.api.Job) needs { std.Log } {
+    std.Log.log(.Warn, "daemon", "job ended in error", [
+        .Str("job", job.id), .Str("host", job.host.clone() ?? "-"), .Uint("attempt", job.attempts.to_u64()),
+        .Str("kind", lb.debug_str(job.error_kind.clone() ?? "")), .Str("reason", lb.debug_str(job.error.clone() ?? "")),
+    ])
+}
+
+// ---------- a job's log ----------
+
+/// Append to a job's log. Callers hold the lock, so a reader never sees a finished job before the last
+/// line about it.
+fn Daemon.note_locked(d: Daemon, mut inner: Inner, id: str, text: str) needs { State } {
+    // While a command runs, its log holds `log_other` bytes besides its output, and the copy on disk
+    // must be right whenever a crash comes: first save where the output is now, with no count; then
+    // write the line; then save the new count.
+    let path = d.log_path(id)
+    let other: Option<u64> = .None
+    if inner.attempts.get_cloned(id) is .Some(rt) { other = rt.log_other }
+    if other is .Some(n) {
+        if inner.attempts.get_cloned(id) is .Some(rt) {
+            let now = AttemptRt { offset: std.num.max(rt.offset, file_len(path).saturating_sub(n)), log_other: .None, ..rt }
+            inner.attempts.insert(id.clone(), now)
+            d.save_attempts_locked(mut inner)
+        }
+    }
+    if (try append_private(path, text)) is .Err(_) { return }
+    grow(mut inner, path, id, text.len())
+    if other is .Some(n) {
+        if inner.attempts.get_cloned(id) is .Some(rt) {
+            inner.attempts.insert(id.clone(), AttemptRt { log_other: .Some(n + text.len()), ..rt })
+            d.save_attempts_locked(mut inner)
+        }
+    }
+}
+
+fn Daemon.note(d: Daemon, id: str, text: str) needs { State } {
+    d.inner.with({ mut inner => d.note_locked(mut inner, id, text) })
+    d.news(id)
+}
+
+/// Something happened to a job that matters after its log is pruned (a lost connection, a requeue, a
+/// failed cancel): note `reason` in its log as an `[lb]` line and say the same in the daemon's journal.
+fn Daemon.event_locked(d: Daemon, mut inner: Inner, id: str, host: str, level: std.log.Level, reason: str) needs { State } {
+    let attempt: u32 = 0
+    if inner.jobs.get_view(id) is .Some(j) { attempt = j.attempts }
+    journal(level, id, host, attempt, reason)
+    d.note_locked(mut inner, id, "[lb] $reason\n")
+}
+
+fn Daemon.event(d: Daemon, id: str, host: str, level: std.log.Level, reason: str) needs { State } {
+    d.inner.with({ mut inner => d.event_locked(mut inner, id, host, level, reason) })
+    d.news(id)
+}
+
+fn grow(mut inner: Inner, path: str, id: str, n: u64) needs { std.sys.Fs } {
+    // Before the first write since this daemon started the file may be older.
+    let len = if inner.log_len.get_cloned(id) is .Some(l) { l + n } else { file_len(path) }
+    inner.log_len.insert(id.clone(), len)
+}
+
+/// The attempt's command started (or a picked-up one goes on), with `offset` bytes of its output
+/// already in the log: from here on, all the log gets is the command's output (unless it is full,
+/// `!exact`), so save how much of it isn't (`AttemptRt.log_other`) before any more comes.
+fn Daemon.output_starts(d: Daemon, id: str, offset: u64, exact: bool) needs { State } {
+    d.inner.with({ mut inner =>
+        let .Some(rt) = inner.attempts.get_cloned(id) else { return }
+        // `[lb]` lines go into the file under the lock, so its size is settled here.
+        let len = file_len(d.log_path(id))
+        let log_other: Option<u64> = if exact && len >= offset { .Some(len - offset) } else { .None }
+        inner.attempts.insert(id.clone(), AttemptRt { offset, log_other, ..rt })
+        d.save_attempts_locked(mut inner)
+    })
+}
+
+/// The log stops being only the command's output, which has reached `offset` bytes: save that exact
+/// offset instead.
+fn Daemon.output_ends(d: Daemon, id: str, offset: u64) needs { State } {
+    d.inner.with({ mut inner =>
+        let .Some(rt) = inner.attempts.get_cloned(id) else { return }
+        inner.attempts.insert(id.clone(), AttemptRt { offset, log_other: .None, ..rt })
+        if rt.log_other is .Some(_) { d.save_attempts_locked(mut inner) }
+    })
+}
+
+/// A worker wrote `n` bytes to the job's log, and the attempt has had `offset` bytes of its command's
+/// output so far.
+fn Daemon.log_grew(d: Daemon, id: str, n: u64, offset: Option<u64>) needs { State } {
+    d.inner.with({ mut inner =>
+        if offset is .Some(o) {
+            if inner.attempts.get_cloned(id) is .Some(rt) {
+                inner.attempts.insert(id.clone(), AttemptRt { offset: o, ..rt })
+                inner.attempts_dirty = true
+            }
+        }
+        if n > 0 { grow(mut inner, d.log_path(id), id, n) }
+    })
+    if n > 0 { d.news(id) }
+}
+
+// ---------- attempts ----------
+
+fn prepared(d: Daemon, hi: u64, move a: Option<Assignment>) -> Option<Assignment> needs { State } {
+    let .Some(b) = a else { return .None }
+    if !b.ready { prepare(d, hi, mut b) }
+    .Some(b)
+}
+
+/// Fill in what a worker needs to run a new attempt of a job.
+fn prepare(d: Daemon, hi: u64, mut a: Assignment) needs { State } {
+    let id = a.job_id.clone()
+    let host = d.cfg.hosts[hi].name.clone()
+    let (known, secrets) = d.inner.with({ mut inner => (inner.jobs.get_cloned(id), inner.secrets.get_cloned(id)) })
+    let .Some(job) = known else { return }
+    let spec = job.spec.clone()
+    if job.attempts > 1 { d.event(id, host, .Info, "attempt ${job.attempts} on host $host") }
+    let env: Vec<(str, str)> = []
+    if !job.gpu_ids.is_empty() {
+        env = gpu_env(job.gpu_vendor ?? .Nvidia, job.gpu_ids)
+        if spec.gpu_share_milli() is .Some(milli) { shared_gpu_env(mut env, milli, spec.gpu_mem()) }
+    }
+    for k in sorted(spec.env) { env.push((k.clone(), spec.env.get_cloned(k) ?? "")) }
+    // Jobs whose secrets were lost in a restart fail on load, so they're here.
+    if secrets is .Some(s) { for k in sorted(s.vars) { env.push((k.clone(), s.vars.get_cloned(k) ?? "")) } }
+    let line = lb.script.JobLine {
+        job_id: id.clone()
+        command: spec.command.clone()
+        env
+        shard: spec.shard ?? 0
+        shards: spec.shards ?? 1
+        cpus: spec.cpus_or_1()
+        repo: spec.repo.clone()
+        rev: spec.rev.clone()
+        cache_key: spec.cache_key.clone()
+        snapshot: spec.snapshot.clone()
+        cwd: spec.cwd.clone()
+        out: spec.out.clone()
+        out_max: lb.outfiles.MAX_OUT
+        out_cap: d.out_cap()
+    }
+    a.line = lb.script.job_line(line)
+    line.push = spec.snapshot is .Some(_)
+    a.push_line = lb.script.job_line(line)
+    a.snapshot = spec.snapshot.clone()
+    a.timeout_secs = spec.timeout_secs
+    if spec.timeout_secs is .Some(s) { a.timeout_at = .Some(std.sys.Clock.now().saturating_add(s.saturating_mul(SEC))) }
+    // A file from an earlier attempt is stale.
+    remove(d.out_path(id))
+    d.inner.with({ mut inner =>
+        inner.attempts.insert(id.clone(), AttemptRt { offset: 0, since: lb.api.now_ms() })
+        inner.attempts_dirty = true
+    })
+    a.ready = true
+}
+
+/// Most bytes of a job's output kept on its host for a restarted daemon to read back: as much as its
+/// log keeps.
+fn Daemon.out_cap(d: Daemon) -> u64 { d.cfg.max_log_mb.saturating_mul(1024 * 1024) }
+
+/// The variables that hand a job its GPUs.
+fn gpu_env(vendor: lb.api.GpuVendor, gpu_ids: Vec<u32>) -> Vec<(str, str)> {
+    let ids = ""
+    for i in 0..gpu_ids.len() { ids.push(if i > 0 { ",${gpu_ids[i]}" } else { "${gpu_ids[i]}" }) }
+    let env: Vec<(str, str)> = []
+    if vendor is .Amd {
+        // The ROCm runtime under HIP, OpenCL and PyTorch reads this. Not HIP_VISIBLE_DEVICES as well: it
+        // filters again, after ROCR has renumbered the GPUs it left visible from 0.
+        env.push(("ROCR_VISIBLE_DEVICES", ids.clone()))
+    } else {
+        // nvidia-smi numbers GPUs in PCI bus order; make CUDA agree.
+        env.push(("CUDA_DEVICE_ORDER", "PCI_BUS_ID"))
+        env.push(("CUDA_VISIBLE_DEVICES", ids.clone()))
+    }
+    env.push(("LB_GPUS", ids))
+    env.push(("LB_GPU_VENDOR", vendor.name()))
+    env
+}
+
+/// Thousandths of a GPU as a number: `0.5`.
+fn share_text(milli: u32) -> str {
+    if milli % 1000 == 0 { return "${milli / 1000}" }
+    let digits = "${1000 + milli % 1000}"[1..].clone()
+    while digits.ends_with("0") { digits = digits[..digits.len() - 1].clone() }
+    "${milli / 1000}.$digits"
+}
+
+/// The extra variables of a job that shares its GPU. JAX and TensorFlow grab most of a GPU's memory at
+/// start by default, which would starve the jobs next to it; these make them allocate as they go. The
+/// job's own `--env` comes later and wins.
+fn shared_gpu_env(mut env: Vec<(str, str)>, milli: u32, gpu_mem_mb: u64) {
+    env.push(("LB_GPU_SHARE", share_text(milli)))
+    env.push(("XLA_PYTHON_CLIENT_PREALLOCATE", "false"))
+    env.push(("TF_FORCE_GPU_ALLOW_GROWTH", "true"))
+    if gpu_mem_mb > 0 { env.push(("LB_GPU_MEM_MB", "$gpu_mem_mb")) }
+}
+
+/// The idle worker that got this job was already dead (its connection dropped while it waited). Make
+/// sure nothing of the job runs there, then try once more on a new worker.
+fn run_again(d: Daemon, hi: u64, move a: Assignment) needs { World } {
+    let cfg = d.cfg.hosts[hi].clone()
+    debug("idle worker was gone; retrying", [.Str("host", cfg.name), .Str("job", a.job_id)])
+    let _ = try ctl_script(d, hi, lb.script.cancel_script(cfg.os, cfg.base(), a.job_id, false), CTL_TIMEOUT)
+    let mux = d.inner.with({ mut inner => inner.hosts[hi].acquire_mux() })
+    worker_main(d, hi, mux, .Some(a))
+}
+
+/// An attempt (or a try to follow one again) ended on a worker. `reused`: the worker had been idle
+/// before it.
+fn over(d: Daemon, hi: u64, move a: Assignment, move o: Outcome, reused: bool) needs { World } {
+    let id = a.job_id.clone()
+    if a.follow is .Some(f) {
+        if !o.gone && (o.exit is .Some(_) || o.stop is .Some(_)) {
+            // Done, cancelled, timed out, or the daemon is stopping.
+            finish_attempt(d, id, hi, o)
+        } else {
+            d.spawn(.Followed { id, hi, f: f.clone(), o })
+        }
+        return
+    }
+    if reused && o.exit is .None && !o.started && o.stop is .None {
+        d.spawn(.Again { hi, a })
+        return
+    }
+    // The command started and the connection dropped: it most likely still runs there, so pick it up
+    // again rather than run it twice.
+    let dropped = o.ran && o.exit is .None && o.stop is .None
+    if dropped && d.cfg.reconnect_secs > 0 && !d.is_stopping() {
+        d.spawn(.Reconnect { id, hi, o })
+    } else {
+        finish_attempt(d, id, hi, o)
+    }
+}
+
+fn Daemon.is_stopping(d: Daemon) -> bool { d.inner.with({ mut i => i.stopping }) }
+
+/// Whether a job may run again after `job.attempts` attempts. Every attempt counts against its
+/// retries, so a job that keeps killing the daemon can't loop forever; reruns after daemon restarts
+/// (`restart_reruns`) don't.
+fn may_retry(job: lb.api.Job, default_retries: u32) -> bool {
+    job.attempts.saturating_sub(job.restart_reruns ?? 0) <= (job.spec.retries ?? default_retries)
+}
+
+/// What the daemon says when it loses the connection an attempt ran on.
+fn lost_msg(host: str, o: Outcome) -> str {
+    let why = lb.transport.last_line(o.stderr.trim())
+    let code = "exit ${fmt_code(o.transport_code)}"
+    "lost connection to $host (${if why.is_empty() { code } else { "$code: $why" }})"
+}
+
+fn fmt_code(c: Option<i32>) -> str { if c is .Some(n) { "$n" } else { "by signal" } }
+
+fn finish_attempt(d: Daemon, id: str, hi: u64, move o: Outcome) needs { World } {
+    let (known, stopping, reprobe) = d.inner.with({ mut inner => d.finish_locked(mut inner, id, hi, o) })
+    if !known { return }
+    d.news(id)
+    if stopping { return }
+    // No exit marker: the job may still be running there, or a cancel flag may be waiting for a job
+    // that never arrived. Clean up both, once the host answers if it doesn't now.
+    if o.exit is .None { cleanup_later(d, hi, id) }
+    if reprobe { d.spawn(.Probe { hi }) }
+    d.wake_up()
+}
+
+/// Returns whether the job is known, whether the daemon is stopping (the attempt then isn't over for
+/// good), and whether the host needs a look.
+fn Daemon.finish_locked(d: Daemon, mut inner: Inner, id: str, hi: u64, o: Outcome) -> (bool, bool, bool) needs { State } {
+    inner.stops.remove(id)
+    inner.interrupted.retain({ i => i != id })
+    let .Some(job) = inner.jobs.get_cloned(id) else { return (false, false, false) }
+    let host = d.cfg.hosts[hi].name.clone()
+    inner.hosts[hi].release(job)
+    job.reconnecting_since = .None
+    job.reconnecting_until = .None
+    if inner.stopping && o.exit is .None {
+        // The attempt may still be running there. The job stays `running` in jobs.json (and its output
+        // offset in attempts.json), so the next daemon picks it up there, or stops what is left of it
+        // before it runs the job again.
+        inner.jobs.insert(id.clone(), job)
+        if !o.ran {
+            if inner.attempts.get_cloned(id) is .Some(rt) {
+                inner.attempts.insert(id.clone(), AttemptRt { in_setup: .Some(true), ..rt })
+                inner.attempts_dirty = true
+            }
+        }
+        d.note_locked(mut inner, id, if o.ran && inner.stop_jobs {
+            "[lb] the daemon is stopping; stopping the job on $host\n"
+        } else if o.ran {
+            "[lb] the daemon is stopping; the job keeps running on $host and the daemon picks it up again when it is back\n"
+        } else {
+            "[lb] the daemon stopped before the job's command started on $host; it runs again when the daemon is back\n"
+        })
+        return (true, true, false)
+    }
+    inner.attempts.remove(id)
+    inner.attempts_dirty = true
+    job.exit_code = o.exit
+    job.out_bytes = o.out_bytes
+    let notes = ""
+    let reprobe = false
+    if o.stop is .Some(.Cancel) {
+        job.state = .Cancelled
+    } else if o.stop is .Some(.Timeout) {
+        job.state = .TimedOut
+    } else if o.exit is .Some(code) {
+        job.state = if code == 0 { .Succeeded } else { .Failed }
+        if code == lb.script.SETUP_FAILED && !o.ran {
+            journal(.Warn, id, host, job.attempts, "setup failed on $host (exit $code; the job's log says why)")
+        }
+    } else {
+        let msg = if o.gone {
+            // Reconnected, but the job is gone (the host rebooted).
+            "lost connection to $host, and nothing of attempt ${job.attempts} is left there"
+        } else { lost_msg(host, o) }
+        if !o.gone {
+            d.lose(mut inner, hi, msg)
+            reprobe = true
+        }
+        journal(.Warn, id, host, job.attempts, msg)
+        notes.push("[lb] $msg\n")
+        if may_retry(job, d.cfg.max_retries) {
+            journal(.Warn, id, host, job.attempts, "requeued on another host")
+            notes.push("[lb] requeued on another host\n")
+            job.state = .Queued
+        } else {
+            job.error_kind = .Some("transport")
+            job.error = .Some(msg)
+            job.state = .Error
+        }
+    }
+    // The log gets its last lines before the job shows as finished.
+    if !notes.is_empty() { d.note_locked(mut inner, id, notes) }
+    if job.state.is_done() { job.finished_at = .Some(lb.api.now_ms()) }
+    if job.state is .Error { journal_error(job) }
+    let again = job.state is .Queued
+    inner.jobs.insert(id.clone(), job)
+    if again { inner.enqueue(id) }
+    inner.dirty = true
+    (true, false, reprobe)
+}
+
+/// The connection to a host dropped: see [[HostRt.lost]].
+fn Daemon.lose(d: Daemon, mut inner: Inner, hi: u64, msg: str) {
+    d.drop_idle(mut inner, hi)
+    inner.hosts[hi].lost(msg)
+}
+
+// ---------- control scripts ----------
+
+/// Bring up the ssh control master for a pool, one connection at a time. Skips spawning
+/// `ssh -O check` if this pool was confirmed alive within the last 10 seconds, avoiding serialized
+/// subprocess storms during bursts.
+fn warm(d: Daemon, hi: u64, mux: lb.transport.Mux) needs { State, std.sys.Process } fails { lb.Fail } {
+    if d.cfg.hosts[hi].is_local() || d.is_warm(hi, mux) { return }
+    d.gates[hi].enter(mux)
+    defer d.gates[hi].leave(mux)
+    warm_now(d, hi, mux)?
+}
+
+fn Daemon.is_warm(d: Daemon, hi: u64, mux: lb.transport.Mux) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    d.inner.with({ mut inner =>
+        let at = match mux { .Control => inner.hosts[hi].ctl_warmed, .Job(n) => inner.hosts[hi].mux_warmed[n] }
+        !inner.hosts[hi].suspect && at is .Some(t) && now.saturating_sub(t) < WARM_TTL
+    })
+}
+
+fn warm_now(d: Daemon, hi: u64, mux: lb.transport.Mux) needs { State, std.sys.Process } fails { lb.Fail } {
+    // Another worker in the same burst may have just verified or started this control master.
+    if d.is_warm(hi, mux) { return }
+    let res = try lb.transport.ensure_master(d.cfg.hosts[hi], d.mux_dir(), mux)
+    let at: Option<u64> = if res is .Ok(_) { .Some(std.sys.Clock.now()) } else { .None }
+    d.inner.with({ mut inner =>
+        match mux {
+            .Control => inner.hosts[hi].ctl_warmed = at
+            .Job(n) => inner.hosts[hi].mux_warmed[n] = at
+        }
+    })
+    res?
+}
+
+/// Run a short script (probe, cancel) over the host's control connection.
+fn ctl_script(d: Daemon, hi: u64, script: str, timeout_ns: u64) -> lb.transport.ScriptOutput
+    needs { State, std.sys.Process } fails { lb.Fail } {
+    d.gates[hi].ctl.with_permit(1, { =>
+        warm(d, hi, .Control)?
+        lb.transport.run_script(d.cfg.hosts[hi], d.mux_dir(), script, std.time.nanos(timeout_ns))?
+    })
+}
+
+/// Ask the host to kill the job's process tree (best effort). `keep_flag` also stops a job that hasn't
+/// started yet.
+fn remote_cancel(d: Daemon, hi: u64, id: str, keep_flag: bool) needs { World } {
+    let host = d.cfg.hosts[hi].clone()
+    match try ctl_script(d, hi, lb.script.cancel_script(host.os, host.base(), id, keep_flag), CTL_TIMEOUT) {
+        .Ok(o) => d.note(id, "[lb] ${o.stdout.trim()} on ${host.name}\n")
+        .Err(e) => d.event(id, host.name, .Warn, "cancel on ${host.name} failed: ${e.msg}")
+    }
+}
+
+// ---------- workers ----------
+
+/// The life of one worker on pool `mux`, with what it leaves behind.
+fn worker_main(d: Daemon, hi: u64, mux: u64, move first: Option<Assignment>) needs { World } {
+    let wid = d.next_seq()
+    // A warm worker counts as "warming" until it is idle for the first time.
+    let warming = first is .None
+    let bell = d.listen("w:$wid")
+    worker_life(d, hi, wid, mux, first, mut warming, bell)
+    d.unlisten(move bell)
+    let left: Option<Assignment> = d.inner.with({ mut inner =>
+        inner.hosts[hi].idle.retain({ w => w != wid })
+        inner.hosts[hi].release_mux(mux)
+        if warming { inner.hosts[hi].warming = inner.hosts[hi].warming.saturating_sub(1) }
+        inner.mail.remove(wid)
+    })
+    // A job came for it as it went.
+    if left is .Some(a) { d.spawn(.Again { hi, a }) }
+}
+
+fn worker_life(d: Daemon, hi: u64, wid: u64, mux: u64, move first: Option<Assignment>, mut warming: bool, bell: Bell)
+    needs { World } {
+    let cfg = d.cfg.hosts[hi].clone()
+    let next = prepared(d, hi, first)
+    if (try warm(d, hi, .Job(mux))) is .Err(e) {
+        // The session's own connection attempt will fail and be reported.
+        debug("ssh master: ${e.msg}", [.Str("host", cfg.name)])
+    }
+    // Each session's markers carry a nonce of its own, so a job's output can't pass for them (see
+    // `lb.script`).
+    let nonce = lb.script.new_nonce()
+    let wid_ms = ""
+    wid_ms.push_hex_u64(lb.api.now_ms(), 0)
+    let prelude = lb.script.worker_script(lb.script.WorkerScript {
+        host: cfg.name.clone()
+        os: cfg.os
+        base_dir: cfg.base()
+        wid: "w$wid_ms-$wid"
+        low_cpu_priority: cfg.low_cpu_priority
+        cache_max_kb: cfg.cache_max_kb()
+        snapshot_max_kb: d.cfg.snapshot_max_kb()
+        prune_mirrors_days: d.cfg.prune_mirrors_days
+        nonce: nonce.clone()
+    })
+    match move open_session(d, hi, mux, cfg, prelude, nonce, next is .Some(_)) {
+        .Idle => {}
+        .Failed(o) => if next is .Some(a) { over(d, hi, a, o, false) }
+        .Open(mode, ready, opened) => {
+            let s = move opened
+            let let_go = if mode is .Oneshot {
+                run_oneshot(d, hi, mut s, prelude, next)
+            } else {
+                stream_jobs(d, hi, wid, mut s, prelude, ready, next, mut warming, bell)
+            }
+            d.kid_ended(s)
+            if let_go {
+                // A local shell is not killed: its next write fails, so it frees the locks it holds and
+                // exits before the command starts, and a clone it is in the middle of finishes into the
+                // host's cache for the rerun. Over ssh, killing the client is what closes the session
+                // there.
+                lb.worker.Session.let_go(move s, cfg.ssh_dest() is .Some(_))
+            } else {
+                s.finish(WORKER_EXIT)
+                lb.worker.Session.end(move s)
+            }
+        }
+    }
+}
+
+enum Opened {
+    /// With whether the worker has reported ready.
+    Open(Mode, bool, lb.worker.Session)
+    /// There is no worker, and this is what it means for its job.
+    Failed(Outcome)
+    /// Nothing for a warm worker to do here.
+    Idle
+}
+
+/// Start the session of a worker.
+fn open_session(d: Daemon, hi: u64, mux: u64, cfg: lb.config.HostConfig, prelude: str, nonce: str, has_job: bool) -> Opened needs { World } {
+    // Find out (once per host) how its shell takes job lines.
+    let mode: Mode = .Oneshot
+    match move d.gates[hi].detect.with_permit(1, { => find_mode(d, hi, mux, cfg, prelude, nonce) }) {
+        .Known(m) => mode = m
+        .Stream(launch, s) => return .Open(.Stream(launch), true, move s)
+        .Unreachable(o) => return .Failed(o)
+    }
+    if mode is .Oneshot && !has_job { return .Idle }
+    let launch: lb.transport.Launch = if mode is .Stream(l) { l } else { .Plain }
+    match try lb.worker.Session.spawn(lb.transport.command(cfg, d.mux_dir(), .Job(mux), launch), nonce) {
+        .Ok(s) => {
+            d.kid_started(s)
+            .Open(mode, false, move s)
+        }
+        .Err(e) => .Failed(if mode is .Oneshot { Outcome {} } else { Outcome.failed("cannot start transport: ${lb.transport.io_text(e)}") })
+    }
+}
+
+/// Transports to kill when the daemon exits.
+fn Daemon.kid_started(d: Daemon, s: lb.worker.Session) { d.kids.with({ mut k => let _ = k.insert(s.pid()) }) }
+fn Daemon.kid_ended(d: Daemon, s: lb.worker.Session) { d.kids.with({ mut k => let _ = k.remove(s.pid()) }) }
+
+/// How a host's shell takes job lines.
+enum Found {
+    Known(Mode)
+    /// Found out just now, on this session, which is ready for a job.
+    Stream(lb.transport.Launch, lb.worker.Session)
+    /// The host can't be reached at all, so nothing was learned.
+    Unreachable(Outcome)
+}
+
+fn find_mode(d: Daemon, hi: u64, mux: u64, cfg: lb.config.HostConfig, prelude: str, nonce: str) -> Found needs { World } {
+    let known: Option<Mode> = d.inner.with({ mut inner => inner.hosts[hi].mode })
+    if known is .Some(m) { return .Known(m) }
+    let found = detect(d, mux, cfg, prelude, nonce)
+    let mode: Mode = .Oneshot
+    if found is .Unreachable(_) { return move found }
+    if found is .Stream(l, _) { mode = .Stream(l) }
+    std.Log.log(.Info, "daemon", "session mode", [.Str("host", cfg.name), .Str("mode", mode.name())])
+    d.inner.with({ mut inner => inner.hosts[hi].mode = .Some(mode) })
+    move found
+}
+
+/// Try the ways of starting a streaming worker in turn. A worker passes if it reports ready and then
+/// answers a line sent a moment later. `prelude` is the worker script, made with `nonce`.
+fn detect(d: Daemon, mux: u64, cfg: lb.config.HostConfig, prelude: str, nonce: str) -> Found needs { World } {
+    let ways: Vec<lb.transport.Launch> = [.Plain]
+    if cfg.os == .Windows && !cfg.is_local() && lb.transport.pump_command(cfg.shell_cmd()) is .Some(_) { ways.push(.Pump) }
+    for launch in ways {
+        match try lb.worker.Session.spawn(lb.transport.command(cfg, d.mux_dir(), .Job(mux), launch), nonce) {
+            .Err(e) => return .Unreachable(Outcome.failed("cannot start transport: ${lb.transport.io_text(e)}"))
+            .Ok(s) => {
+                d.kid_started(s)
+                if answers(mut s, prelude) ?? false { return .Stream(launch, move s) }
+                // ssh exits with 255 when the connection itself failed.
+                let code = s.exit_code()
+                let stderr = s.stderr()
+                d.kid_ended(s)
+                lb.worker.Session.end(move s)
+                if code == .Some(255) { return .Unreachable(Outcome { transport_code: code, stderr }) }
+                let way = if launch is .Pump { "Pump" } else { "Plain" }
+                let exit = if code is .Some(c) { "Some($c)" } else { "None" }
+                debug("worker check failed", [.Str("host", cfg.name), .Str("launch", way), .Str("code", exit)])
+            }
+        }
+    }
+    .Known(.Oneshot)
+}
+
+fn answers(mut s: lb.worker.Session, prelude: str) -> bool needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    s.send(prelude)?
+    if s.wait_marker(WORKER_READY) != .Some(.Ready) { return false }
+    std.time.sleep(std.time.nanos(PING_SETTLE))
+    let ping = "${lb.api.now_ms()}"
+    s.send(lb.script.ping_line(ping))?
+    s.wait_marker(WORKER_PONG) == .Some(.Pong(ping))
+}
+
+/// Script and job in one write, then EOF, as a shell needs that can't read from an open stdin. True if
+/// the session is to be let go rather than ended.
+fn run_oneshot(d: Daemon, hi: u64, mut s: lb.worker.Session, prelude: str, move first: Option<Assignment>) -> bool needs { World } {
+    let .Some(a) = first else { return false }
+    let (o, let_go) = run_job(d, hi, mut s, a, .Some(prelude.clone()))
+    over(d, hi, a, o, false)
+    let_go
+}
+
+fn send_oneshot(d: Daemon, mut s: lb.worker.Session, prelude: str, a: Assignment) -> bool needs { World } {
+    let sent = (try s.send("$prelude${a.push_line}")) is .Ok(_)
+    if sent { if a.snapshot is .Some(snap) { sent = (try send_snapshot(d, mut s, snap, .None)) is .Ok(_) } }
+    // Read once the job has ended: its files go then.
+    if sent { s.send(lb.script.gc_line()) ?? () }
+    s.close_stdin()
+    sent
+}
+
+/// Run jobs on a worker that takes one line per job, until there are none left for it.
+/// True as with [[run_oneshot]].
+fn stream_jobs(d: Daemon, hi: u64, wid: u64, mut s: lb.worker.Session, prelude: str, ready: bool, move first: Option<Assignment>, mut warming: bool, bell: Bell) -> bool
+    needs { World } {
+    let next = first
+    if !ready {
+        if (try s.send(prelude)) is .Err(_) && next is .None { return false }
+        if next is .None && s.wait_marker(WORKER_READY) != .Some(.Ready) { return false }
+    }
+    // Jobs left dirs behind that an idle worker should delete.
+    let dirty = false
+    let reused = false
+    loop {
+        let report: Option<(Assignment, Outcome)> = .None
+        if next is .Some(a) {
+            let (o, let_go) = run_job(d, hi, mut s, a, .None)
+            if o.exit is .None || o.stop is .Some(_) {
+                // The job may still run or need its files: leave them.
+                over(d, hi, a.clone(), o, reused)
+                return let_go
+            }
+            dirty = true
+            report = .Some((a.clone(), o))
+        }
+        // Go on the idle list before reporting the job: its slot is free the moment it is reported, and
+        // the next job should find this worker instead of starting a new one. (The shell reads lines in
+        // order, so it may still be tidying up when the next one arrives.)
+        let listed: bool = d.inner.with({ mut inner =>
+            if warming {
+                warming = false
+                inner.hosts[hi].warming = inner.hosts[hi].warming.saturating_sub(1)
+            }
+            let ok = inner.hosts[hi].schedulable() && !inner.stopping
+            if ok { inner.hosts[hi].idle.push(wid) }
+            ok
+        })
+        if report is .Some(r) { over(d, hi, r.0.clone(), r.1.clone(), reused) }
+        reused = true
+        next = if listed { prepared(d, hi, wait_for_job(d, hi, wid, mut s, bell, mut dirty)) } else { .None }
+        if next is .None { break }
+    }
+    // Let the worker delete its dirs and exit by itself. It keeps the last job's files until it hears
+    // from us again (a daemon that restarted may still need them), so say it's done with them.
+    if dirty { s.send(lb.script.gc_line()) ?? () }
+    false
+}
+
+/// Sit on the idle list until a job comes. `.None` when the worker is no longer wanted, or gone.
+fn wait_for_job(d: Daemon, hi: u64, wid: u64, mut s: lb.worker.Session, bell: Bell, mut dirty: bool) -> Option<Assignment> needs { World } {
+    let gc_at = std.sys.Clock.now() + GC_AFTER_IDLE
+    let idle_until = std.sys.Clock.now() + IDLE_TTL
+    loop {
+        bell.clear()
+        let (mail, listed) = d.inner.with({ mut inner => (inner.mail.remove(wid), inner.hosts[hi].idle.contains(wid)) })
+        if mail is .Some(a) { return .Some(a) }
+        if !listed { return .None }
+        if s.is_over() { return .None }
+        let now = std.sys.Clock.now()
+        if dirty && now >= gc_at {
+            // Stays listed: a job that arrives meanwhile just waits for the delete, which beats a new
+            // session.
+            if (try s.send(lb.script.gc_line())) is .Err(_) { return .None }
+            dirty = false
+        }
+        if now >= idle_until {
+            d.inner.with({ mut inner =>
+                let surplus = inner.hosts[hi].idle.len() > d.cfg.hosts[hi].warm_sessions.to_u64() || !inner.hosts[hi].schedulable()
+                if surplus { inner.hosts[hi].idle.retain({ w => w != wid }) }
+            })
+            idle_until = now + IDLE_TTL
+            continue
+        }
+        let _ = bell.wait(std.num.min(if dirty { gc_at.saturating_sub(now) } else { LOOK_EVERY }, idle_until - now))
+    }
+}
+
+/// Run one job on a worker and copy its output to the log. `prelude`: the worker's script, when it goes
+/// to the shell together with the job. Returns the outcome, and whether the session is to be let go
+/// rather than ended.
+fn run_job(d: Daemon, hi: u64, mut s: lb.worker.Session, a: Assignment, prelude: Option<str>) -> (Outcome, bool) needs { World } {
+    let log = lb.joblog.JobLog.open(d.log_path(a.job_id), d.out_cap()) catch {
+        // Counts as started, so an idle worker isn't blamed for it.
+        e => return (Outcome { stderr: "cannot open log: ${lb.transport.io_text(e)}", started: true }, false)
+    }
+    let out = OutRecv {}
+    let run = Run { offset: a.offset }
+    // Without its line the worker has nothing to run.
+    let sent = if prelude is .Some(p) { send_oneshot(d, mut s, p, a) } else { (try s.send(a.line)) is .Ok(_) }
+    if sent { follow_job(d, hi, mut s, a, mut log, mut out, mut run) }
+    let n = log.finish() ?? 0
+    if n > 0 { d.log_grew(a.job_id, n, .None) }
+    lb.joblog.JobLog.close(move log)
+    OutRecv.close(move out)
+    let o = run.o
+    if o.exit is .None && !(o.stop is .Some(.Detach)) {
+        o.transport_code = s.exit_code()
+        o.stderr = s.stderr()
+    }
+    (o, run.let_go)
+}
+
+/// How far [[follow_job]] is.
+struct Run {
+    o: Outcome = Outcome {}
+    offset: u64
+    /// Between LB-RUN and LB-RAN all output is the command's.
+    in_cmd: bool = false
+    /// The log is full: output goes to its tail file now.
+    tailing: bool = false
+    /// The log's last byte is a newline (or it has none from us yet).
+    at_bol: bool = true
+    /// Orders to stop seen so far.
+    seen: u32 = 0
+    kill_at: Option<u64> = .None
+    /// The daemon is stopping and lets the job finish its setup until then.
+    setup_until: Option<u64> = .None
+    let_go: bool = false
+}
+
+fn follow_job(d: Daemon, hi: u64, mut s: lb.worker.Session, a: Assignment, mut log: lb.joblog.JobLog, mut out: OutRecv, mut r: Run) needs { World } {
+    let id = a.job_id.clone()
+    loop {
+        if s.next(SLICE) is .Some(ev) { if !on_event(d, hi, mut s, a, mut log, mut out, mut r, ev) { return } }
+        if !on_order(d, hi, id, mut r) { return }
+        let now = std.sys.Clock.now()
+        if r.o.stop is .None && a.timeout_at is .Some(t) && now >= t {
+            r.o.stop = .Some(.Timeout)
+            d.event(id, d.cfg.hosts[hi].name, .Warn, "timed out after ${a.timeout_secs ?? 0}s")
+            d.spawn(.Cancel { hi, id: id.clone(), keep_flag: true })
+            r.kill_at = .Some(now + KILL_GRACE)
+        }
+        if r.kill_at is .Some(t) && now >= t {
+            s.kill()
+            r.kill_at = .None
+        }
+        if r.o.stop is .None && r.setup_until is .Some(t) && now >= t {
+            // Its setup takes too long: leave it, and the next daemon runs the job again.
+            r.o.stop = .Some(.Detach)
+            r.let_go = true
+            return
+        }
+    }
+}
+
+/// Look for a new order to stop the job. False when following it is over.
+fn on_order(d: Daemon, hi: u64, id: str, mut r: Run) -> bool needs { World } {
+    if r.o.stop is .Some(_) { return true }
+    let (order, setup_deadline) = d.inner.with({ mut inner => (inner.stops.get_cloned(id) ?? StopOrder {}, inner.setup_deadline) })
+    if order.n == r.seen { return true }
+    r.seen = order.n
+    let .Some(stop) = order.stop else { return true }
+    if stop == .Detach && !r.o.ran {
+        // Still in setup (clone, snapshot): let it finish while the daemon may wait, so the command starts
+        // and runs on.
+        let now = std.sys.Clock.now()
+        if setup_deadline is .Some(until) && until > now {
+            r.setup_until = .Some(until)
+            d.note(id, "[lb] the daemon is stopping; letting the job's setup finish first (up to ${(until - now + SEC - 1) / SEC}s)\n")
+            return true
+        }
+        r.o.stop = .Some(stop)
+        r.let_go = true
+        return false
+    }
+    r.o.stop = .Some(stop)
+    // On a detach the command runs on without us.
+    if stop == .Detach { return false }
+    d.note(id, "[lb] cancel requested\n")
+    d.spawn(.Cancel { hi, id: id.clone(), keep_flag: true })
+    r.kill_at = .Some(std.sys.Clock.now() + KILL_GRACE)
+    true
+}
+
+/// Deal with what the worker sent. False when the job, or the session, is over.
+fn on_event(d: Daemon, hi: u64, mut s: lb.worker.Session, a: Assignment, mut log: lb.joblog.JobLog, mut out: OutRecv, mut r: Run, move ev: lb.worker.Ev) -> bool
+    needs { World } {
+    let id = a.job_id.clone()
+    let marker = match ev {
+        .Eof => return false
+        .Out(bytes) => {
+            if !bytes.is_empty() { r.at_bol = bytes[bytes.len() - 1] == '\n' }
+            let n = log.write(bytes) ?? 0
+            if r.in_cmd { r.offset += bytes.len() }
+            d.log_grew(id, n, if r.in_cmd { .Some(r.offset) } else { .None })
+            if r.in_cmd && log.tailing() && !r.tailing {
+                r.tailing = true
+                d.output_ends(id, r.offset)
+            }
+            return true
+        }
+        .Marker(m) => m
+    }
+    match marker {
+        .Start => {
+            r.o.started = true
+            reconnected(d, id)
+        }
+        .Run => {
+            r.o.ran = true
+            r.in_cmd = true
+            d.mark_recovery(id, .PickedUp)
+            r.tailing = log.tailing()
+            d.output_starts(id, r.offset, !r.tailing)
+            if r.setup_until is .Some(_) && r.o.stop is .None {
+                // Its setup is done and its command runs on without us, like every other running job.
+                r.o.stop = .Some(.Detach)
+                return false
+            }
+        }
+        .Ran => {
+            r.in_cmd = false
+            d.output_ends(id, r.offset)
+        }
+        .Gone => r.o.gone = true
+        .Skip(skipped) => if r.in_cmd {
+            // Counted as received, so the next daemon to pick the job up asks for what follows the gap.
+            r.offset += skipped
+            let start = if r.at_bol { "" } else { "\n" }
+            r.at_bol = true
+            let n = log.gap(skipped, "$start[lb] … $skipped bytes of output dropped here: while no daemon followed the job, ${d.cfg.hosts[hi].name} kept only its newest ${d.cfg.max_log_mb} MB …\n") ?? 0
+            d.log_grew(id, n, .Some(r.offset))
+            // The log no longer holds every byte counted: a crash resumes from the saved offset instead.
+            d.output_ends(id, r.offset)
+        }
+        .Need(want) => return send_wanted(d, mut s, a, want, .None)
+        .NeedDelta(want, have) => return send_wanted(d, mut s, a, want, .Some(have.clone()))
+        .Exit(code) => {
+            r.o.exit = .Some(code)
+            return false
+        }
+        .OutBegin => out.begin(d.out_path(id), false)
+        .OutBeginGz => out.begin(d.out_path(id), true)
+        .Data(line) => out.add(line)
+        .OutEnd(rc) => if out.open {
+            match try out.finish(rc) {
+                .Ok(n) => {
+                    r.o.out_bytes = .Some(n)
+                    d.note(id, "[lb] --out: $n bytes ready to fetch\n")
+                }
+                .Err(e) => d.note(id, "[lb] --out: ${e.msg}\n")
+            }
+        }
+        .BadLine => return false
+        .Ready | .Pong(_) => {}
+    }
+    true
+}
+
+/// Send the worker the snapshot it asks for: only the job's own; anything else gets "none", which
+/// fails the job's setup. False if that failed.
+fn send_wanted(d: Daemon, mut s: lb.worker.Session, a: Assignment, want: str, have: Option<str>) -> bool needs { World } {
+    let res = if a.snapshot == .Some(want.clone()) { try send_snapshot(d, mut s, want, have) } else { try s.send("0\n") }
+    if res is .Err(e) {
+        debug("sending snapshot${if have is .Some(_) { " delta" } else { "" }} failed: ${lb.transport.io_text(e)}", [.Str("job", a.job_id)])
+        return false
+    }
+    true
+}

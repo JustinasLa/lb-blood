@@ -1,0 +1,242 @@
+/// Probing hosts and handing queued jobs to them.
+namespace lb.daemon
+
+/// Priorities a job can have.
+const RANKS: u64 = 3
+
+fn probe_host(d: Daemon, hi: u64) needs { World } {
+    let began = std.sys.Clock.now()
+    let start: Option<(u32, Vec<GpuKey>)> = d.inner.with({ mut inner =>
+        if inner.hosts[hi].probing { return .None }
+        inner.hosts[hi].probing = true
+        .Some((inner.hosts[hi].used, inner.hosts[hi].gpus_in_use()))
+    })
+    let .Some((used_before, gpus_before)) = start else { return }
+    let cfg = d.cfg.hosts[hi].clone()
+    let res = try probe_once(d, hi, cfg)
+    let now = std.sys.Clock.now()
+    d.inner.with({ mut inner =>
+        inner.hosts[hi].probing = false
+        match res {
+            .Ok(p) => inner.hosts[hi].came_back(p, used_before, gpus_before, began, now)
+            .Err(e) => {
+                // Idle workers there may be dead too; new ones start when it answers.
+                d.drop_idle(mut inner, hi)
+                inner.hosts[hi].missed(e.msg, std.num.max(d.cfg.offline_after, 1))
+            }
+        }
+    })
+    d.refill(hi)
+    d.wake_up()
+}
+
+fn probe_once(d: Daemon, hi: u64, cfg: lb.config.HostConfig) -> lb.probe.ProbeResult needs { World } fails { lb.Fail } {
+    let out = ctl_script(d, hi, lb.probe.probe_script(cfg.os, cfg.base(), d.tools), d.cfg.probe_timeout_secs.saturating_mul(SEC))?
+    lb.probe.parse_probe(out.stdout) catch {
+        e => {
+            let err = out.stderr.trim()
+            fail if err.is_empty() { e } else { lb.Fail.new(lb.transport.last_line(err)) }
+        }
+    }
+}
+
+/// A probe worked.
+fn HostRt.came_back(mut h: HostRt, p: lb.probe.ProbeResult, used_before: u32, gpus_before: Vec<GpuKey>, began: u64, now: u64) needs { std.Log } {
+    if h.status != .Online {
+        std.Log.log(.Info, "daemon", "host online", [.Str("host", h.cfg.name), .Uint("cores", p.cores.to_u64())])
+        // It may have come back different: check its shell again.
+        h.mode = .None
+    }
+    h.status = .Online
+    h.failures = 0
+    h.suspect = false
+    h.last_error = .None
+    h.used_at_probe = std.num.max(used_before, h.used)
+    let held = gpus_before.clone()
+    for k in h.gpus_in_use() { if !held.contains(k) { held.push(k) } }
+    h.gpus_held_at_probe = held
+    h.probe = .Some(p.clone())
+    h.probe_began = .Some(began)
+    h.refresh_tags()
+    h.probed_at = .Some(now)
+}
+
+/// A probe failed.
+fn HostRt.missed(mut h: HostRt, why: str, offline_after: u32) needs { std.Log } {
+    h.failures += 1
+    h.clear_warmed()
+    h.last_error = .Some("probe failed: $why")
+    if h.status == .Unknown || (h.status == .Online && h.failures >= offline_after) {
+        // The outermost message only, as in the journal line of the original.
+        std.Log.log(.Warn, "daemon", "host offline", [.Str("host", h.cfg.name), .Str("error", why)])
+        h.status = .Offline
+    }
+}
+
+fn has_room(views: Vec<lb.scheduler.HostView>) -> bool {
+    views.find_index({ v => v.schedulable && v.free() > 0 }) is .Some(_)
+}
+
+/// Start every queued job that has room.
+fn dispatch_once(d: Daemon) needs { State } {
+    let now = std.sys.Clock.now()
+    let (start, changed) = d.inner.with({ mut inner => dispatch_locked(d, mut inner, now) })
+    for id in changed { d.news(id) }
+    for w in start { d.spawn(w.clone()) }
+}
+
+/// Returns the workers to start, and the jobs that changed.
+fn dispatch_locked(d: Daemon, mut inner: Inner, mono: u64) -> (Vec<Work>, Vec<str>) needs { State } {
+    let start: Vec<Work> = []
+    let changed: Vec<str> = []
+    if inner.queue.is_empty() || inner.stopping { return (start, changed) }
+    let now = lb.api.now_ms()
+    // Queue timeouts only need a look about once a second.
+    let check_expiry = now.saturating_sub(inner.expiry_checked) >= 1000
+    if check_expiry { inner.expiry_checked = now }
+    let keys: Vec<Vec<GpuKey>> = []
+    let base: Vec<lb.scheduler.HostView> = []
+    for h in inner.hosts {
+        keys.push(h.gpu_keys())
+        base.push(h.view_now())
+    }
+    let room = has_room(base)
+    if !room && !check_expiry { return (start, changed) }
+    // The queue is in priority order (see `QueueKey`) and a job that doesn't fit yet doesn't stop the
+    // jobs behind it. Without a guard that lets a wide job (say --cpus 8) wait forever: each slot that
+    // frees goes to a small job further back. So a job that has to wait claims its cpus, GPUs and
+    // memory on every host it could ever run on, and jobs of *lower* priority only start in the room
+    // left after those claims. Jobs of the same priority still fill gaps around it, as before, and
+    // nothing running is ever stopped.
+    // claims[host * RANKS + rank] = what waiting jobs of that rank hold back there.
+    let claims: Vec<Claim> = Vec.from_fn(inner.hosts.len() * RANKS, { _ => Claim {} })
+    let claimed: Vec<bool> = [false, false, false]
+    // Some job of this rank waits for whole GPUs.
+    let gpu_claimed: Vec<bool> = [false, false, false]
+    let waiting: Vec<QueueKey> = []
+    let picks: Vec<(u64, str)> = []
+    while room || check_expiry {
+        let .Some(key) = inner.queue.pop_first() else { break }
+        let rank = key.rank.to_u64()
+        let .Some(seen) = inner.jobs.get_view(key.id) else { continue }
+        let demand = lb.scheduler.Demand.of(seen.spec, seen.hosts_tried)
+        let expired = seen.spec.queue_timeout_secs is .Some(t) && now.saturating_sub(seen.submitted_at) > t.saturating_mul(1000)
+        // The GPUs it would get, chosen on the same views it was placed with, so it never lands on a
+        // GPU held back.
+        let picked: Option<(u64, Vec<u64>)> = .None
+        if room {
+            let higher = false
+            for r in 0..rank { if claimed[r] { higher = true } }
+            // A shared job also stays off GPUs that jobs of its own priority wait for whole.
+            let drain = demand.gpu_share is .Some(_) && gpu_claimed[rank]
+            // Hosts where an earlier attempt of it may still run.
+            let blocked: Vec<u64> = []
+            if !inner.cleanups.is_empty() {
+                for left in inner.cleanups.to_vec_cloned() { if left.id == key.id { blocked.push(left.hi) } }
+            }
+            if higher || drain || !blocked.is_empty() {
+                let views = base.clone()
+                for b in blocked { views[b].schedulable = false }
+                for hi in 0..views.len() {
+                    for r in 0..rank {
+                        let c = claims[hi * RANKS + r]
+                        views[hi].hold_back(c.cpus, c.gpus + c.shared_gpus, c.mem_mb)
+                    }
+                    if drain { views[hi].hold_back_gpus(claims[hi * RANKS + rank].gpus) }
+                }
+                picked = place(views, demand)
+            } else {
+                picked = place(base, demand)
+            }
+        }
+        let .Some((hi, gpus)) = picked else {
+            if check_expiry && expired {
+                let job = inner.jobs.get_cloned(key.id) ?? continue
+                job.state = .Error
+                job.error_kind = .Some("no_eligible_host")
+                job.error = .Some("no eligible host had room before the queue timeout")
+                job.finished_at = .Some(now)
+                journal_error(job)
+                inner.jobs.insert(key.id.clone(), job)
+                changed.push(key.id.clone())
+                continue
+            }
+            for i in 0..base.len() {
+                if !base[i].could_fit(demand) { continue }
+                let c = claims[i * RANKS + rank]
+                c.cpus = c.cpus.saturating_add(demand.cpus)
+                c.gpus = c.gpus.saturating_add(demand.gpus)
+                if demand.gpu_share is .Some(_) { c.shared_gpus += 1 }
+                c.mem_mb = c.mem_mb.saturating_add(demand.mem_mb)
+                claims[i * RANKS + rank] = c
+                claimed[rank] = true
+                if demand.gpus > 0 { gpu_claimed[rank] = true }
+            }
+            waiting.push(key)
+            continue
+        }
+        let job = inner.jobs.get_cloned(key.id) ?? continue
+        base[hi].used += job.spec.cpus_or_1()
+        base[hi].mem_free_mb = base[hi].mem_free_mb.saturating_sub(job.spec.mem())
+        lb.scheduler.apply_gpus(mut base[hi].gpus, gpus, demand)
+        let host = base[hi].name.clone()
+        job.gpu_ids = []
+        for g in gpus { job.gpu_ids.push(keys[hi][g].index) }
+        job.gpu_vendor = if gpus.is_empty() { .None } else { .Some(keys[hi][gpus[0]].vendor) }
+        job.state = .Running
+        job.host = .Some(host.clone())
+        job.attempts += 1
+        job.hosts_tried.push(host)
+        if job.started_at is .None { job.started_at = .Some(now) }
+        inner.jobs.insert(key.id.clone(), job)
+        changed.push(key.id.clone())
+        picks.push((hi, key.id.clone()))
+        room = has_room(base)
+    }
+    // Every host is full: the rest of the queue waits too.
+    for k in waiting { inner.queue.insert(k.clone()) }
+    for (hi, id) in picks {
+        let job = inner.jobs.get_cloned(id) ?? continue
+        inner.hosts[hi].hold(job, mono)
+        inner.stops.insert(id.clone(), StopOrder {})
+        let a = Assignment { job_id: id.clone() }
+        if (try inner.hosts[hi].idle.pop()) is .Ok(wid) {
+            inner.mail.insert(wid, a)
+            d.ring("w:$wid")
+        } else {
+            start.push(.Worker { hi, mux: inner.hosts[hi].acquire_mux(), first: .Some(a) })
+        }
+    }
+    if !changed.is_empty() { inner.dirty = true }
+    (start, changed)
+}
+
+/// The host for a job, and which of its GPUs.
+fn place(views: Vec<lb.scheduler.HostView>, demand: lb.scheduler.Demand) -> Option<(u64, Vec<u64>)> {
+    let .Some(hi) = lb.scheduler.pick(views, demand) else { return .None }
+    let .Some(gpus) = lb.scheduler.choose_gpus(views[hi].gpus, demand) else { return .None }
+    .Some((hi, gpus))
+}
+
+/// Start a worker on a host: for one job (`first`), or warm with none.
+fn Daemon.spawn_worker(d: Daemon, hi: u64, move first: Option<Assignment>) {
+    let mux = d.inner.with({ mut inner => inner.hosts[hi].acquire_mux() })
+    d.spawn(.Worker { hi, mux, first })
+}
+
+/// Bring a host's idle workers up to its `warm_sessions`.
+fn Daemon.refill(d: Daemon, hi: u64) {
+    let muxes: Vec<u64> = d.inner.with({ mut inner =>
+        let out: Vec<u64> = []
+        if inner.stopping || !inner.hosts[hi].schedulable() || inner.hosts[hi].mode == .Some(.Oneshot) { return out }
+        // Until the first worker has shown what the shell can do, start one.
+        let warm = d.cfg.hosts[hi].warm_sessions
+        let want = if inner.hosts[hi].mode is .Some(_) { warm } else { std.num.min(warm, 1) }
+        while inner.hosts[hi].idle.len() + inner.hosts[hi].warming.to_u64() < want.to_u64() {
+            inner.hosts[hi].warming += 1
+            out.push(inner.hosts[hi].acquire_mux())
+        }
+        out
+    })
+    for mux in muxes { d.spawn(.Worker { hi, mux, first: .None }) }
+}

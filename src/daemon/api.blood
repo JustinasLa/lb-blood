@@ -1,0 +1,329 @@
+/// What the HTTP API asks of the daemon: submit, look, cancel, drain.
+namespace lb.daemon
+
+const MAX_LOG_CHUNK: u64 = 256 * 1024
+
+/// One read of a job's log.
+pub struct LogRead {
+    pub data: std.bytes.Bytes
+    pub next: u64
+    /// The job is finished and this read reached the end of its log.
+    pub done: bool
+    pub state: lb.api.JobState
+    pub host: Option<str>
+}
+
+pub fn Daemon.submit(d: Daemon, spec: lb.api.JobSpec) -> lb.api.Job needs { State, std.sys.Random } fails { ApiErr } {
+    let jobs = d.submit_many([spec.clone()])?
+    jobs[0].clone()
+}
+
+/// Queue several jobs, or none of them if one is invalid.
+pub fn Daemon.submit_many(d: Daemon, specs: Vec<lb.api.JobSpec>) -> Vec<lb.api.Job> needs { State, std.sys.Random } fails { ApiErr } {
+    if specs.is_empty() { fail ApiErr.bad("no jobs given") }
+    let jobs = d.inner.with({ mut inner => d.submit_locked(mut inner, specs)? })
+    d.wake_up()
+    jobs
+}
+
+/// A host as a new job may see it. Hosts not probed yet might still fit, so assume they could: any
+/// number of GPUs of any vendor, and every tool the probe looks for.
+fn HostRt.view_ahead(h: HostRt, tools: Vec<str>) -> lb.scheduler.HostView {
+    let v = h.view_now()
+    if h.slots() is .None { v.slots = std.u32.MAX / 2 }
+    if h.probe is .None {
+        for t in tools { v.tags.push(t.clone()) }
+        v.tags.push(lb.config.GPU_TAG.clone())
+        for g in lb.api.TAGGED_VENDORS { v.tags.push(g.name()) }
+    }
+    v
+}
+
+fn Daemon.submit_locked(d: Daemon, mut inner: Inner, specs: Vec<lb.api.JobSpec>) -> Vec<lb.api.Job>
+    needs { State, std.sys.Random } fails { ApiErr } {
+    let views: Vec<lb.scheduler.HostView> = []
+    for h in inner.hosts { views.push(h.view_ahead(d.tools)) }
+    for spec in specs {
+        validate_spec(spec)?
+        if spec.snapshot is .Some(id) {
+            if !d.snapshot_exists(id)? {
+                fail ApiErr.bad("snapshot $id is not on the daemon; upload it first (PUT /snapshots/$id)")
+            }
+        }
+        let demand = lb.scheduler.Demand.of(spec, [])
+        if !lb.scheduler.placeable(views, demand) {
+            let hint = if views.find_index({ v => v.opt_in is .Some(_) }) is .Some(_) {
+                " (dedicated hosts such as Colab only take jobs that --requires them)"
+            } else { "" }
+            fail ApiErr.new(422, "no_eligible_host", "${lb.scheduler.unplaceable_reason(views, demand)}, so the job could never start; see `lb hosts` for hosts, tags and memory$hint")
+        }
+    }
+    let now = lb.api.now_ms()
+    let jobs: Vec<lb.api.Job> = []
+    for s in specs {
+        let spec = s.clone()
+        let id = d.new_id(inner)
+        if spec.secrets is .Some(values) {
+            if !values.vars.is_empty() {
+                inner.secrets.insert(id.clone(), values.clone())
+                inner.secrets_dirty = true
+                spec.secrets = .Some(values.masked())
+            }
+        }
+        let job = lb.api.Job { id: id.clone(), spec, state: .Queued, attempts: 0, submitted_at: now }
+        inner.submit_seq.insert(id.clone(), inner.next_seq)
+        inner.next_seq += 1
+        inner.jobs.insert(id.clone(), job.clone())
+        inner.order.push(id.clone())
+        inner.enqueue(id)
+        jobs.push(job)
+    }
+    inner.dirty = true
+    jobs
+}
+
+/// Eight hex digits no job has.
+fn Daemon.new_id(d: Daemon, inner: Inner) -> str needs { State, std.sys.Random } {
+    loop {
+        let id = lb.script.new_nonce()[..8].clone()
+        if !inner.jobs.contains(id) && !exists(d.log_path(id)) { return id }
+    }
+}
+
+pub fn Daemon.jobs(d: Daemon) -> Vec<lb.api.Job> { d.inner.with({ mut inner => inner.jobs_of(inner.order) }) }
+
+/// The last `n` jobs submitted, oldest first.
+pub fn Daemon.last_jobs(d: Daemon, n: u64) -> Vec<lb.api.Job> {
+    d.inner.with({ mut inner =>
+        let ids = inner.order[inner.order.len().saturating_sub(n)..].to_vec()
+        inner.jobs_of(ids)
+    })
+}
+
+pub fn Daemon.job(d: Daemon, id: str) -> lb.api.Job fails { ApiErr } { d.inner.with({ mut inner => inner.job(id)? }) }
+
+pub fn Daemon.cancel(d: Daemon, id: str) -> lb.api.Job needs { State } fails { ApiErr } {
+    let job = d.inner.with({ mut inner =>
+        let job = inner.job(id)?
+        if job.state is .Queued {
+            inner.dequeue(id)
+            d.note_locked(mut inner, id, "[lb] cancelled while queued\n")
+            job.state = .Cancelled
+            job.finished_at = .Some(lb.api.now_ms())
+            inner.jobs.insert(id.clone(), job.clone())
+            inner.dirty = true
+        } else if job.state is .Running {
+            d.order_stop(mut inner, id, .Cancel)
+        }
+        job
+    })
+    if job.state is .Cancelled { d.news(id) }
+    job
+}
+
+/// Tell whoever follows a running attempt to stop it.
+fn Daemon.order_stop(d: Daemon, mut inner: Inner, id: str, stop: Stop) {
+    if inner.stops.get_cloned(id) is .Some(o) {
+        inner.stops.insert(id.clone(), StopOrder { stop: .Some(stop), n: o.n + 1 })
+        d.ring("s:$id")
+    }
+}
+
+pub fn Daemon.hosts(d: Daemon) -> Vec<lb.api.HostInfo> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    d.inner.with({ mut inner =>
+        let infos: Vec<lb.api.HostInfo> = []
+        for h in inner.hosts { infos.push(h.info(now)) }
+        // Only running attempts can be reconnecting.
+        for id in inner.attempts.keys_view() {
+            let .Some(job) = inner.jobs.get_view(id) else { continue }
+            if job.reconnecting_since is .None { continue }
+            if inner.host_index(job.host.clone() ?? "") is .Some(hi) {
+                infos[hi].waiting_jobs.push(lb.api.WaitingJob { id: id.clone(), until: job.reconnecting_until })
+            }
+        }
+        for left in inner.cleanups.to_vec_cloned() { infos[left.hi].left_behind.push(left.id.clone()) }
+        for info in mut infos {
+            info.waiting_jobs.sort_by_key({ w => (w.until is .Some(_), w.until ?? 0, w.id.clone()) })
+        }
+        infos
+    })
+}
+
+pub fn Daemon.set_enabled(d: Daemon, name: str, enabled: bool) -> lb.api.HostInfo needs { State } fails { ApiErr } {
+    let now = std.sys.Clock.now()
+    let (hi, info) = d.inner.with({ mut inner =>
+        let hi = inner.host_index(name) ?? fail ApiErr.not_found("host", name)
+        inner.hosts[hi].enabled = enabled
+        if enabled {
+            inner.drained.remove(name)
+        } else {
+            d.drop_idle(mut inner, hi)
+            inner.drained.insert(name.clone())
+        }
+        // Written under the lock so two quick drain/enable calls land in order.
+        if (try save_drained(d.state_dir, inner.drained)) is .Err(e) {
+            warn("cannot save drained.json, $name is not remembered across a restart: ${lb.transport.io_text(e)}")
+        }
+        (hi, inner.hosts[hi].info(now))
+    })
+    if enabled { d.refill(hi) }
+    d.wake_up()
+    info
+}
+
+/// Close a host's idle workers.
+fn Daemon.drop_idle(d: Daemon, mut inner: Inner, hi: u64) {
+    let ids = inner.hosts[hi].idle.clone()
+    inner.hosts[hi].idle.clear()
+    for w in ids { d.ring("w:$w") }
+}
+
+/// Free and total MB on `state_dir`'s filesystem, cached for 5 seconds so `/health` doesn't fork
+/// `df` on every call.
+pub fn Daemon.state_disk(d: Daemon) -> Option<(u64, u64)> needs { std.sys.Clock, std.sys.Process } {
+    let now = std.sys.Clock.now()
+    let known: Option<DiskLook> = d.disk.with({ mut c => c })
+    if known is .Some(l) { if now - l.at < 5 * SEC { return l.free_total_mb } }
+    let free_total_mb = lb.probe.local_disk(d.state_dir)
+    d.disk.with({ mut c => c = .Some(DiskLook { at: std.sys.Clock.now(), free_total_mb }) })
+    free_total_mb
+}
+
+/// How long a job's log is.
+fn Daemon.known_len(d: Daemon, mut inner: Inner, id: str) -> u64 needs { std.sys.Fs } {
+    if inner.log_len.get_cloned(id) is .Some(n) { return n }
+    let n = file_len(d.log_path(id))
+    inner.log_len.insert(id.clone(), n)
+    n
+}
+
+/// Does `id` have new log bytes past `offset`, has it finished, or has its state moved away from
+/// `state`? Reads no file it doesn't have to.
+pub fn Daemon.log_ready(d: Daemon, id: str, offset: u64, state: Option<str>) -> bool needs { std.sys.Fs } fails { ApiErr } {
+    d.inner.with({ mut inner =>
+        let .Some(j) = inner.jobs.get_view(id) else { fail ApiErr.not_found("job", id) }
+        let now = j.state
+        if now.is_done() || (state is .Some(s) && s != now.name()) { return true }
+        d.known_len(mut inner, id) > offset
+    })
+}
+
+/// Up to [[MAX_LOG_CHUNK]] log bytes from `offset`, with the job as it was then.
+pub fn Daemon.read_log(d: Daemon, id: str, offset: u64) -> (LogRead, lb.api.Job) needs { std.sys.Fs } fails { ApiErr } {
+    let (job, known) = d.inner.with({ mut inner => (inner.job(id)?, inner.log_len.get_cloned(id)) })
+    let path = d.log_path(id)
+    let len = known ?? file_len(path)
+    let data = std.bytes.Bytes.new()
+    if offset < len { read_part(path, offset, mut data) ?? () }
+    let next = offset + data.len()
+    (LogRead { data, next, done: job.state.is_done() && next >= len, state: job.state, host: job.host.clone() }, job)
+}
+
+fn read_part(path: str, offset: u64, mut data: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = std.sys.Fs.read_at(fd, offset, MAX_LOG_CHUNK, mut data)?
+}
+
+/// Which of these (by index) have something new: more log, or a finished job. Cheap, so many waiting
+/// readers can ask after every change.
+pub fn Daemon.changed(d: Daemon, items: Vec<lb.api.WatchItem>) -> Vec<u64> needs { std.sys.Fs } fails { ApiErr } {
+    d.inner.with({ mut inner =>
+        let out: Vec<u64> = []
+        for i in 0..items.len() {
+            let .Some(j) = inner.jobs.get_view(items[i].id) else { fail ApiErr.not_found("job", items[i].id) }
+            let done = j.state.is_done()
+            if d.known_len(mut inner, items[i].id) > items[i].offset || done { out.push(i) }
+        }
+        out
+    })
+}
+
+/// What became of the jobs the last daemon left running.
+pub fn Daemon.recovery(d: Daemon) -> lb.api.Recovery {
+    let jobs: Vec<lb.api.RecoveredJob> = d.inner.with({ mut inner =>
+        let out: Vec<lb.api.RecoveredJob> = []
+        for id in inner.recovery.keys_view() {
+            let host: Option<str> = .None
+            if inner.jobs.get_view(id) is .Some(j) { host = j.host.clone() }
+            out.push(lb.api.RecoveredJob { id: id.clone(), host, state: inner.recovery.get_cloned(id) ?? .Pending })
+        }
+        out
+    })
+    jobs.sort_by_key({ j => j.id.clone() })
+    lb.api.Recovery { started_ms: d.started_ms, jobs }
+}
+
+// ---------- checks ----------
+
+fn validate_spec(spec: lb.api.JobSpec) fails { ApiErr } {
+    if spec.command.trim().is_empty() { fail ApiErr.bad("command is empty") }
+    if spec.cpus is .Some(0) { fail ApiErr.bad("cpus must be at least 1") }
+    for t in spec.require {
+        if !lb.config.is_safe_name(t) { fail ApiErr.bad("tag ${lb.debug_str(t)} is not valid") }
+    }
+    for k in sorted(spec.env) {
+        if !is_env_name(k) { fail ApiErr.bad("env name ${lb.debug_str(k)} is not valid") }
+    }
+    if spec.secrets is .Some(secrets) {
+        for k in sorted(secrets.vars) {
+            if !is_env_name(k) { fail ApiErr.bad("secret name ${lb.debug_str(k)} is not valid") }
+            if spec.env.contains(k) { fail ApiErr.bad("$k is both an env and a secret") }
+            if secrets.vars.get_cloned(k) == .Some(lb.api.SECRET_MASK.clone()) {
+                fail ApiErr.bad("secret $k has the masked value ${lb.api.SECRET_MASK}; pass the real value")
+            }
+        }
+    }
+    if spec.shard is .Some(s) { if spec.shards is .Some(n) { if s >= n { fail ApiErr.bad("shard must be below shards") } } }
+    if spec.cache_key is .Some(k) {
+        if !lb.config.is_safe_name(k) {
+            fail ApiErr.bad("cache key ${lb.debug_str(k)} must use only [A-Za-z0-9_.-] and not start with '.'")
+        }
+    }
+    if spec.shards is .Some(0) { fail ApiErr.bad("shards must be at least 1") }
+    if spec.out.len() > 64 { fail ApiErr.bad("at most 64 --out globs") }
+    for g in spec.out {
+        if !is_relative_path(g) {
+            fail ApiErr.bad("--out ${lb.debug_str(g)} must be a relative path or glob without '..'")
+        }
+    }
+    if spec.snapshot is .Some(_) && spec.repo is .Some(_) { fail ApiErr.bad("a job takes a repo or a snapshot, not both") }
+    if spec.cwd is .Some(dir) {
+        if !is_relative_path(dir) { fail ApiErr.bad("cwd ${lb.debug_str(dir)} must be a relative path without '..'") }
+    }
+    if spec.gpus is .Some(g) {
+        let n = g.n
+        if !(n >= 0.0 && n <= 1024.0 && (n < 1.0 || n.floor() == n)) {
+            fail ApiErr.bad("gpus $n must be a whole number of GPUs, or a share of one below 1 (e.g. 0.5)")
+        }
+        if n > 0.0 && n < 0.001 { fail ApiErr.bad("a GPU share must be at least 0.001") }
+    }
+}
+
+/// The names in `m`, in order: Rust's maps are sorted.
+fn sorted(m: Map<str, str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in m.keys_view() { out.push(k.clone()) }
+    out.sort()
+    out
+}
+
+fn is_env_name(k: str) -> bool {
+    let first = true
+    for b in std.bytes.of_str(k) {
+        let digit = b >= '0' && b <= '9'
+        if !(b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (digit && !first)) { return false }
+        first = false
+    }
+    !first
+}
+
+/// A relative path that stays inside its base: no leading `/`, no `..`, no backslashes or drive
+/// letters.
+pub fn is_relative_path(p: str) -> bool {
+    if p.is_empty() || p.starts_with("/") { return false }
+    for c in ["\\", ":", "\0", "\n"] { if p.contains(c) { return false } }
+    for part in p.split("/") { if part == ".." { return false } }
+    true
+}
