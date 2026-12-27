@@ -16,7 +16,7 @@ const DISCARD: u64 = 64 * 1024 * 1024
 const LIMITS: http.ConnLimits = http.ConnLimits { max_head: 65_536, max_headers: 100 }
 
 /// `setsockopt`, for the time limits on connections. `main` provides it.
-@target(os: "linux")
+@target(os: "linux", os: "macos")
 pub shareable extern service Sock {
     fn setsockopt(fd: i32, level: i32, name: i32, @ptr value: [u8], len: u32) -> i32 fails { std.os.Errno } = "setsockopt";
 }
@@ -702,7 +702,8 @@ fn limit_idle(listener: std.os.Fd) needs { Sock } {
     tv.push_u64_le(IDLE_SECS)
     tv.push_u64_le(0)
     // SOL_SOCKET with SO_RCVTIMEO and SO_SNDTIMEO.
-    for name in [20i32, 21i32] { let _ = try Sock.setsockopt(listener.borrow().raw_fd(), 1, name, tv.view_of(), 16) }
+    let (level, names) = if std.os.target() is .Linux { (1i32, [20i32, 21i32]) } else { (0xffffi32, [0x1006i32, 0x1005i32]) }
+    for name in names { let _ = try Sock.setsockopt(listener.borrow().raw_fd(), level, name, tv.view_of(), 16) }
 }
 
 fn accept_loop(d: lb.daemon.Daemon, listener: std.os.Fd) needs { Serve } {
