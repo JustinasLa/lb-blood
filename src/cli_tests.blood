@@ -41,7 +41,7 @@ test "gpu_cell names vendor and model" {
 
 test "overload note says why" {
     let h = std.json.decode<lb.api.HostInfo>(r#"{
-        "name": "contabo", "ssh": null, "os": "linux", "status": "online",
+        "name": "homebox", "ssh": null, "os": "linux", "status": "online",
         "enabled": true, "suspect": false, "cores": 8, "slots": null,
         "reserve": 3, "used": 6, "running_jobs": 1, "external": 1, "free": 0,
         "busy": 8.0, "mem_free_mb": null, "load1": 17.04, "uname": null,
