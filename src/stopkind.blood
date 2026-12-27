@@ -1,0 +1,94 @@
+/// Telling a restart from a real stop when `lb serve` gets SIGTERM.
+///
+/// systemd sends the same SIGTERM for `systemctl stop` and `systemctl restart`. While it waits for
+/// the daemon to exit, the unit's job in the manager says which it is (`systemctl --user list-jobs
+/// <unit>` shows `stop` or `restart`), so the daemon asks.
+///
+/// - A `restart` job (also `try-restart`, `reload-or-restart`, and what `lb init` runs): a restart,
+///   the jobs keep running.
+/// - A `stop` job while the user manager itself is stopping (reboot, shutdown, logout without
+///   linger): the daemon comes back with the machine, so this counts as a restart too.
+/// - Any other `stop` job (`systemctl stop`, `disable --now`): a real stop.
+/// - No job, or not under systemd at all (`kill`, `systemctl kill`, a container's stop): a restart,
+///   which loses nothing; `lb cancel` stops jobs.
+///
+/// Ctrl-C (SIGINT) of `lb serve` in a terminal is always a real stop; see `lb.server.serve`.
+namespace lb.stopkind
+
+/// The systemd unit this process runs as, if systemd started it.
+pub fn own_unit() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    // systemd sets INVOCATION_ID for every unit it starts; a shell in a terminal doesn't have it,
+    // even inside a systemd session scope.
+    if std.sys.Env.var_bytes("INVOCATION_ID") is .None { return .None }
+    unit_from_cgroup(std.sys.Fs.read_text("/proc/self/cgroup") ?? "")
+}
+
+/// The service unit in `/proc/self/cgroup` (cgroup v2, or the v1 `name=systemd` line).
+fn unit_from_cgroup(text: str) -> Option<str> {
+    let .Some(line) = cgroup_line(text) else { return .None }
+    // `ID:CONTROLLERS:PATH`; the path may hold more colons.
+    let first = std.text.find(line, ":") ?? line.len()
+    let second = std.text.find_from(line, ":", std.num.min(first + 1, line.len())) ?? line.len()
+    if second == line.len() { return .None }
+    let path = line[second + 1..].clone()
+    while path.ends_with("/") { path = path[..path.len() - 1].clone() }
+    let parts = path.split("/")
+    let last = parts[parts.len() - 1].clone()
+    if last.ends_with(".service") && last != ".service" { .Some(last) } else { .None }
+}
+
+fn cgroup_line(text: str) -> Option<str> {
+    let lines = text.lines()
+    for l in lines { if l.starts_with("0::") { return .Some(l.clone()) } }
+    for l in lines { if l.contains(":name=systemd:") { return .Some(l.clone()) } }
+    .None
+}
+
+/// The type of `unit`'s job in `systemctl list-jobs --no-legend --plain` output.
+fn job_type(list_jobs: str, unit: str) -> Option<str> {
+    for l in list_jobs.lines() {
+        let f: Vec<str> = []
+        for w in l.replace("\t", " ").split(" ") { if !w.is_empty() { f.push(w.clone()) } }
+        if f.len() >= 3 && f[1] == unit { return .Some(f[2].clone()) }
+    }
+    .None
+}
+
+/// What a SIGTERM means, from the unit's job type and the manager's state (`systemctl
+/// is-system-running`).
+fn decide(job: Option<str>, manager: Option<str>) -> (lb.daemon.Shutdown, str) {
+    let j = job.clone() ?? ""
+    if j.contains("restart") { return (.Restart, "systemd is restarting the unit") }
+    if j != "stop" { return (.Restart, "no stop job for the unit in systemd") }
+    if manager == .Some("stopping") {
+        return (.Restart, "the systemd manager itself is stopping (reboot or logout)")
+    }
+    (.Stop, "systemd is stopping the unit")
+}
+
+/// What the SIGTERM this daemon just got means, and why.
+pub fn on_sigterm() -> (lb.daemon.Shutdown, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(unit) = own_unit() else { return (.Restart, "not started by systemd") }
+    let jobs = systemctl(["list-jobs", "--no-legend", "--plain", unit.clone()]) ?? ""
+    let job = job_type(jobs, unit)
+    let manager: Option<str> = .None
+    if job == .Some("stop") && systemctl(["is-system-running"]) is .Some(out) { manager = .Some(out.trim()) }
+    let d = decide(job, manager)
+    (d.0, "${d.1} ($unit)")
+}
+
+/// `systemctl --user ARGS` stdout, or None if it can't run within 3 s. (`is-system-running` exits
+/// non-zero for states other than `running`.)
+fn systemctl(args: Vec<str>) -> Option<str> needs { std.sys.Process } { run_within("systemctl", args, 3_000_000_000) }
+
+fn run_within(program: str, args: Vec<str>, limit_ns: u64) -> Option<str> needs { std.sys.Process } {
+    let all: Vec<str> = ["--user"]
+    for a in args { all.push(a.clone()) }
+    let cmd = std.sys.Command { args: move all, timeout_ns: limit_ns, ..std.sys.command(program) }
+    let opts = std.sys.SpawnOptions { stdin: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped() }
+    // A child past its time is killed, and `close` says so.
+    let out = try { std.sys.IoChild.close(std.sys.spawn_io(cmd, opts)?)? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if out.timed_out { .None } else { .Some(out.stdout.clone()) }
+}

@@ -1,0 +1,723 @@
+/// The coordinator: host state, probe loop, dispatcher and job runner. This file holds the state
+/// itself; the others in `daemon/` do one job each on it.
+namespace lb.daemon
+
+/// Most finished jobs kept, however recent (`history_hours` is the usual limit): a day of a sweep
+/// that runs 2,000 jobs an hour. About 1 KB each in `history.jsonl`, which only grows by the jobs
+/// that finish.
+const KEEP_FINISHED: u64 = 50_000
+/// Concurrent probe/cancel sessions per host (sshd's MaxSessions is 10).
+const CTL_SESSIONS: u64 = 6
+/// Locks per host for bringing up its ssh pools, one connection at a time. Pools past this many
+/// share them.
+const MUX_LOCKS: u64 = 32
+/// A GPU at or above this utilization, with no job of ours on it, is treated as busy with other work
+/// (a game, another render).
+const GPU_BUSY_UTIL: u32 = 50
+/// A `--mem` job's memory stays promised on top of the probed free memory until a probe that began
+/// this long after the job started: by then the job has had time to allocate it and the probe shows
+/// it as used.
+const MEM_SETTLE: u64 = 10 * SEC
+/// Nanoseconds in a second: spans and monotonic times are in nanoseconds here.
+const SEC: u64 = 1_000_000_000
+
+/// What the daemon's code does to the world. `State` is the part that only touches files.
+bundle State = { std.sys.Fs, std.sys.Clock, std.Log }
+bundle World = { std.sys.Fs, std.sys.Clock, std.Log, std.sys.Process, std.sys.Random, std.sys.Net }
+
+/// How jobs reach a host's shell.
+@derive(Copy, Eq, Show)
+enum Mode {
+    /// Long-lived workers that take one line per job.
+    Stream(lb.transport.Launch)
+    /// The shell can't read from a stdin that stays open: one session per job, with the script and
+    /// the job written at once.
+    Oneshot
+}
+
+fn Mode.name(m: Mode) -> str {
+    match m {
+        .Stream(.Plain) => "worker"
+        .Stream(.Pump) => "worker-powershell"
+        .Oneshot => "per-job"
+    }
+}
+
+/// Room that waiting jobs of one priority hold back on a host.
+@derive(Copy)
+struct Claim {
+    cpus: u32 = 0
+    /// Whole GPUs waiting jobs need: held back from lower-priority jobs, and from shared jobs of the
+    /// same priority (so a stream of shared jobs can't keep every GPU partly busy forever).
+    gpus: u32 = 0
+    /// One GPU per waiting shared job: held back from lower-priority jobs.
+    shared_gpus: u32 = 0
+    mem_mb: u64 = 0
+}
+
+/// A GPU on a host: indices are per vendor, so a box with an NVIDIA and an AMD card has two GPU 0s.
+@derive(Copy, Eq, Ord, Show)
+struct GpuKey { vendor: lb.api.GpuVendor, index: u32 }
+
+/// A running job's share of a GPU (`--gpus 0.5`, or `--gpu-mem` alone).
+struct GpuShare {
+    job: str
+    key: GpuKey
+    /// Thousandths of the GPU.
+    milli: u32
+    /// GPU memory it was promised.
+    mem_mb: u64
+    since: u64
+}
+
+/// Memory a running `--mem` job was promised on a host.
+struct MemHold { job: str, mb: u64, since: u64 }
+
+/// Why the daemon is shutting down.
+@derive(Copy, Eq, Show)
+pub enum Shutdown {
+    /// It comes back soon (`systemctl restart`, a reboot): running jobs keep running and the next
+    /// daemon picks them up.
+    Restart
+    /// A real stop (`systemctl stop`, Ctrl-C): running jobs are killed and queued again, as if the
+    /// daemon had never started them.
+    Stop
+}
+
+@derive(Copy, Eq, Show)
+enum Stop {
+    Cancel
+    Timeout
+    /// The daemon is shutting down: stop following the attempt and leave the job running on its host
+    /// for the next daemon to pick up.
+    Detach
+}
+
+/// The latest order to stop a running attempt. `n` counts the orders, so whoever follows the attempt
+/// can tell a new one.
+@derive(Copy)
+struct StopOrder { stop: Option<Stop> = .None, n: u32 = 0 }
+
+/// What the daemon must remember about a running attempt to pick it up again after a restart. Saved
+/// in `attempts.json`.
+@derive(Copy, std.Json)
+struct AttemptRt {
+    /// Bytes of the command's output received so far.
+    offset: u64
+    /// When the attempt started (unix ms), for its `--timeout`.
+    since: u64
+    /// A planned stop caught it before its command started: running it again doesn't use a retry.
+    @std.Json(omit_empty) in_setup: Option<bool> = .None
+    /// While the command runs: how many bytes of the job's log are not its output. Everything after
+    /// them is, so after a crash the log's length minus this is exactly how much output the daemon
+    /// got, however old `offset` is. Saved whenever it changes (when the command starts, and around
+    /// an `[lb]` line), never per output line. `.None` when the log stops being only output: after
+    /// the command, or once the log is full.
+    @std.Json(omit_empty) log_other: Option<u64> = .None
+    /// Since when (unix ms) its host couldn't be reached to pick it up after a restart (`.None`: it
+    /// could, or nobody tried yet). Kept across restarts so `unreachable_grace_secs` counts from the
+    /// first failure.
+    @std.Json(omit_empty) unreachable_since: Option<u64> = .None
+}
+
+/// Error returned to API callers.
+@derive(Eq, Show)
+pub struct ApiErr {
+    pub status: u16
+    pub code: str
+    pub msg: str
+}
+
+fn ApiErr.new(status: u16, code: str, move msg: str) -> ApiErr { ApiErr { status, code: code.clone(), msg } }
+fn ApiErr.bad(move msg: str) -> ApiErr { ApiErr.new(400, "bad_request", msg) }
+fn ApiErr.io(move msg: str) -> ApiErr { ApiErr.new(500, "io", msg) }
+fn ApiErr.not_found(what: str, name: str) -> ApiErr { ApiErr.new(404, "not_found", "$what $name not found") }
+
+struct HostRt {
+    cfg: lb.config.HostConfig
+    tags: Vec<str>
+    /// Dedicated hosts: the tags a job must require to run here.
+    opt_in: Option<Vec<str>>
+    status: lb.api.HostStatus = lb.api.HostStatus.Unknown
+    enabled: bool
+    suspect: bool = false
+    probe: Option<lb.probe.ProbeResult> = .None
+    probed_at: Option<u64> = .None
+    /// Our cpus while the last probe ran, used to work out external load.
+    used_at_probe: u32 = 0
+    failures: u32 = 0
+    last_error: Option<str> = .None
+    used: u32 = 0
+    running: u32 = 0
+    /// GPUs our running jobs hold.
+    gpus_held: Vec<GpuKey> = []
+    /// GPUs we held, or shared, while the last probe ran: their load is ours.
+    gpus_held_at_probe: Vec<GpuKey> = []
+    /// Shares of GPUs our running shared jobs hold.
+    gpu_shares: Vec<GpuShare> = []
+    /// Memory promised to our running `--mem` jobs.
+    mem_holds: Vec<MemHold> = []
+    /// When the last good probe began.
+    probe_began: Option<u64> = .None
+    /// Workers on each ssh pool.
+    mux: Vec<u32> = []
+    /// When each job ssh pool's control master was last confirmed alive.
+    mux_warmed: Vec<Option<u64>> = []
+    /// When the control ssh master was last confirmed alive.
+    ctl_warmed: Option<u64> = .None
+    probing: bool = false
+    /// `.None` until the first worker has found out what the host's shell can do.
+    mode: Option<Mode> = .None
+    /// `min_free_disk_mb` from the config.
+    min_disk_mb: u64
+    /// Workers waiting for a job, by their id. One taken off the list closes, unless it finds a job
+    /// for it in `Inner.mail`.
+    idle: Vec<u64> = []
+    /// Warm workers that are starting and not idle yet.
+    warming: u32 = 0
+}
+
+fn HostRt.new(move cfg: lb.config.HostConfig, min_disk_mb: u64) -> HostRt {
+    HostRt {
+        tags: cfg.all_tags()
+        opt_in: if cfg.is_dedicated() { .Some(cfg.opt_in_tags()) } else { .None }
+        enabled: cfg.enabled
+        min_disk_mb
+        cfg
+    }
+}
+
+/// The daemon lost its connection to a job here: check the host again before it gets more work, and
+/// drop sessions that may be dead too.
+fn HostRt.lost(mut h: HostRt, msg: str) {
+    h.suspect = true
+    h.idle.clear()
+    h.clear_warmed()
+    h.last_error = .Some(msg.clone())
+}
+
+/// Hold the room a job's attempt takes here.
+fn HostRt.hold(mut h: HostRt, job: lb.api.Job, now: u64) {
+    let s = job.spec
+    h.used += s.cpus_or_1()
+    h.running += 1
+    let vendor = job.gpu_vendor ?? .Nvidia
+    let milli = s.gpu_share_milli()
+    if milli is .Some(m) && !job.gpu_ids.is_empty() {
+        let key = GpuKey { vendor, index: job.gpu_ids[0] }
+        h.gpu_shares.push(GpuShare { job: job.id.clone(), key, milli: m, mem_mb: s.gpu_mem(), since: now })
+    } else {
+        for index in job.gpu_ids { h.gpus_held.push(GpuKey { vendor, index }) }
+    }
+    if s.mem() > 0 { h.mem_holds.push(MemHold { job: job.id.clone(), mb: s.mem(), since: now }) }
+}
+
+/// Give back the room a job's attempt held here.
+fn HostRt.release(mut h: HostRt, job: lb.api.Job) {
+    h.used = h.used.saturating_sub(job.spec.cpus_or_1())
+    h.running = h.running.saturating_sub(1)
+    if job.spec.gpu_share_milli() is .Some(_) {
+        h.gpu_shares.retain({ s => s.job != job.id })
+    } else {
+        let vendor = job.gpu_vendor ?? .Nvidia
+        h.gpus_held.retain({ k => k.vendor != vendor || !job.gpu_ids.contains(k.index) })
+    }
+    h.mem_holds.retain({ m => m.job != job.id })
+}
+
+fn HostRt.slots(h: HostRt) -> Option<u32> {
+    if h.cfg.slots is .Some(n) { return .Some(n) }
+    if h.probe is .Some(p) { .Some(p.cores) } else { .None }
+}
+
+/// More runnable tasks than cores (see [[lb.scheduler.overloaded]]). Ignored, like other outside
+/// load, with `respect_external_load = false`.
+fn HostRt.overloaded(h: HostRt) -> bool {
+    if h.probe is .Some(p) {
+        h.cfg.respect_external_load && lb.scheduler.overloaded(p.cores, p.load1, p.cpu_pressure)
+    } else { false }
+}
+
+fn HostRt.external(h: HostRt) -> u32 {
+    if h.probe is .Some(p) {
+        if h.cfg.respect_external_load { return lb.scheduler.external_cores(p.busy, h.used_at_probe) }
+    }
+    0
+}
+
+/// GPUs jobs may use: the probed ones, NVIDIA first (only the first `gpus` if that is set), or
+/// `0..gpus` of unknown vendor when the probe finds none.
+fn HostRt.gpu_keys(h: HostRt) -> Vec<GpuKey> {
+    let keys: Vec<GpuKey> = []
+    if h.probe is .Some(p) { for g in p.gpus { keys.push(GpuKey { vendor: g.vendor, index: g.index }) } }
+    if h.cfg.gpus is .Some(n) {
+        if keys.is_empty() {
+            for index in 0..n { keys.push(GpuKey { vendor: .Unknown, index }) }
+        } else {
+            keys.truncate(n.to_u64())
+        }
+    }
+    keys
+}
+
+fn HostRt.probed_gpu(h: HostRt, key: GpuKey) -> Option<lb.probe.Gpu> {
+    if h.probe is .Some(p) { for g in p.gpus { if g.vendor == key.vendor && g.index == key.index { return .Some(g.clone()) } } }
+    .None
+}
+
+/// A GPU none of our jobs held at the last probe, but that was busy then.
+fn HostRt.gpu_busy_elsewhere(h: HostRt, key: GpuKey) -> bool {
+    if !h.cfg.respect_external_load || h.gpus_held_at_probe.contains(key) { return false }
+    if h.probed_gpu(key) is .Some(g) { g.util >= GPU_BUSY_UTIL } else { false }
+}
+
+/// GPUs our jobs use, whole or shared.
+fn HostRt.gpus_in_use(h: HostRt) -> Vec<GpuKey> {
+    let keys = h.gpus_held.clone()
+    for s in h.gpu_shares { keys.push(s.key) }
+    keys
+}
+
+/// Is a promise made at `since` one the last probe can't be trusted to show yet?
+fn HostRt.unsettled(h: HostRt, since: u64) -> bool {
+    if h.probe_began is .Some(b) { b < since + MEM_SETTLE } else { true }
+}
+
+/// What our shared jobs hold on a GPU.
+@derive(Copy)
+struct ShareLoad {
+    jobs: u32 = 0
+    /// Thousandths.
+    milli: u32 = 0
+    promised_mb: u64 = 0
+    /// Memory promised to jobs the last probe can't show yet.
+    unsettled_mb: u64 = 0
+}
+
+fn HostRt.gpu_share_load(h: HostRt, key: GpuKey) -> ShareLoad {
+    let load = ShareLoad {}
+    for s in h.gpu_shares {
+        if s.key != key { continue }
+        load.jobs += 1
+        load.milli += s.milli
+        load.promised_mb += s.mem_mb
+        if h.unsettled(s.since) { load.unsettled_mb += s.mem_mb }
+    }
+    load
+}
+
+fn HostRt.gpu_view(h: HostRt, key: GpuKey) -> lb.scheduler.GpuView {
+    let (mem_mb, used) = if h.probed_gpu(key) is .Some(g) { (g.mem_mb, g.mem_used_mb) } else { (0u64, 0u64) }
+    let load = h.gpu_share_load(key)
+    let open = !h.gpus_held.contains(key) && !h.gpu_busy_elsewhere(key)
+    lb.scheduler.GpuView {
+        vendor: key.vendor
+        mem_mb
+        free: open && load.jobs == 0
+        open
+        share_used: load.milli
+        mem_room_mb: lb.scheduler.gpu_mem_room(mem_mb, used, load.unsettled_mb, load.promised_mb)
+    }
+}
+
+/// Memory promised to `--mem` jobs that the last probe can't be trusted to show yet (see
+/// [[lb.scheduler.mem_free_for_jobs]]).
+fn HostRt.mem_unsettled(h: HostRt) -> u64 {
+    let sum: u64 = 0
+    for m in h.mem_holds { if h.unsettled(m.since) { sum += m.mb } }
+    sum
+}
+
+/// Config tags, plus `gpu` and each vendor's tag (`nvidia`, `amd`) once a usable GPU has been found,
+/// and the tools the last good probe found on PATH.
+fn HostRt.refresh_tags(mut h: HostRt) {
+    let more: Vec<str> = []
+    let gpus = h.gpu_keys()
+    if !gpus.is_empty() { more.push(lb.config.GPU_TAG.clone()) }
+    for v in lb.api.TAGGED_VENDORS { if gpus.find_index({ g => g.vendor == v }) is .Some(_) { more.push(v.name()) } }
+    for t in h.tools() { more.push(t.clone()) }
+    let tags = h.cfg.all_tags()
+    for t in more { if !tags.contains(t) { tags.push(t.clone()) } }
+    h.tags = tags
+}
+
+/// Tools the last good probe found (none before the first one).
+fn HostRt.tools(h: HostRt) -> Vec<str> { if h.probe is .Some(p) { p.tools.clone() } else { [] } }
+
+fn HostRt.schedulable(h: HostRt) -> bool {
+    h.status == .Online && h.enabled && !h.suspect && h.slots() is .Some(_) && !h.disk_low()
+}
+
+/// The last probe found less free disk than `min_free_disk_mb`.
+fn HostRt.disk_low(h: HostRt) -> bool {
+    if h.probe is .Some(p) { if p.disk_free_mb is .Some(f) { return f < h.min_disk_mb } }
+    false
+}
+
+fn HostRt.view_now(h: HostRt) -> lb.scheduler.HostView {
+    let gpus: Vec<lb.scheduler.GpuView> = []
+    for k in h.gpu_keys() { gpus.push(h.gpu_view(k)) }
+    let (total, free) = if h.probe is .Some(p) { (p.mem_total_mb, p.mem_free_mb) } else { (0u64, 0u64) }
+    lb.scheduler.HostView {
+        name: h.cfg.name.clone()
+        schedulable: h.schedulable()
+        probed: h.probe is .Some(_)
+        slots: h.slots() ?? 0
+        reserve: h.cfg.reserve_cores
+        used: h.used
+        external: h.external()
+        tags: h.tags.clone()
+        gpus
+        mem_total_mb: total
+        mem_free_mb: lb.scheduler.mem_free_for_jobs(free, h.mem_unsettled())
+        opt_in: h.opt_in.clone()
+        overloaded: h.overloaded()
+        fallback: h.cfg.is_fallback()
+    }
+}
+
+/// A place on one of the host's ssh pools.
+fn HostRt.acquire_mux(mut h: HostRt) -> u64 {
+    if h.mux.find_index({ n => n < lb.transport.JOBS_PER_MUX }) is .Some(i) {
+        h.mux[i] += 1
+        return i
+    }
+    h.mux.push(1)
+    h.mux_warmed.push(.None)
+    h.mux.len() - 1
+}
+
+fn HostRt.release_mux(mut h: HostRt, i: u64) { h.mux[i] = h.mux[i].saturating_sub(1) }
+
+fn HostRt.clear_warmed(mut h: HostRt) {
+    h.ctl_warmed = .None
+    for w in mut h.mux_warmed { w = .None }
+}
+
+fn HostRt.gpu_infos(h: HostRt) -> Vec<lb.api.GpuInfo> {
+    let out: Vec<lb.api.GpuInfo> = []
+    for k in h.gpu_keys() {
+        let v = h.gpu_view(k)
+        let shared_jobs = h.gpu_share_load(k).jobs
+        let state = if h.gpus_held.contains(k) { "lb" }
+            else if h.gpu_busy_elsewhere(k) { "busy" }
+            else if shared_jobs > 0 { "shared" }
+            else { "free" }
+        let g = h.probed_gpu(k) ?? lb.probe.Gpu { index: k.index, name: "GPU", mem_mb: 0, mem_used_mb: 0, util: 0 }
+        out.push(lb.api.GpuInfo {
+            index: k.index
+            vendor: k.vendor
+            name: g.name.clone()
+            mem_mb: g.mem_mb
+            mem_used_mb: g.mem_used_mb
+            util: g.util
+            state
+            shared_jobs
+            share_used: v.share_used.to_f64() / lb.scheduler.WHOLE_GPU.to_f64()
+            mem_room_mb: if v.mem_mb > 0 { .Some(v.mem_room_mb) } else { .None }
+        })
+    }
+    out
+}
+
+fn HostRt.info(h: HostRt, now: u64) -> lb.api.HostInfo {
+    let v = h.view_now()
+    let info = lb.api.HostInfo {
+        name: h.cfg.name.clone()
+        ssh: h.cfg.ssh_label()
+        colab: h.cfg.colab is .Some(_)
+        opt_in: h.opt_in.clone() ?? []
+        os: h.cfg.os.name()
+        status: h.status
+        enabled: h.enabled
+        suspect: h.suspect
+        slots: h.slots()
+        reserve: h.cfg.reserve_cores
+        used: h.used
+        running_jobs: h.running
+        external: v.external
+        free: if v.schedulable { v.free() } else { 0 }
+        disk_low: h.disk_low()
+        mem_reserved_mb: h.mem_unsettled()
+        overloaded: v.overloaded
+        fallback: v.fallback
+        tags: h.tags.clone()
+        tools: h.tools()
+        gpus: h.gpu_infos()
+        gpus_free: if v.schedulable { v.gpus_free() } else { 0 }
+        last_error: h.last_error.clone()
+        idle_workers: h.idle.len().to_u32()
+    }
+    if h.mode is .Some(m) { info.session_mode = .Some(m.name()) }
+    if h.probed_at is .Some(t) { info.last_probe_secs_ago = .Some((now - t) / SEC) }
+    if h.probe is .Some(p) {
+        info.cores = .Some(p.cores)
+        info.busy = .Some((p.busy * 10.0 + 0.5).floor() / 10.0)
+        info.mem_free_mb = .Some(p.mem_free_mb)
+        info.disk_free_mb = p.disk_free_mb
+        info.disk_total_mb = p.disk_total_mb
+        if p.mem_total_mb > 0 { info.mem_total_mb = .Some(p.mem_total_mb) }
+        info.load1 = p.load1
+        info.cpu_pressure = p.cpu_pressure
+        info.uname = .Some(p.uname.clone())
+    }
+    info
+}
+
+/// Queue ordering key: higher priority first, then older first, then in submission order (which
+/// breaks ties within a batch).
+@derive(Eq, Ord)
+struct QueueKey {
+    /// 0 for the highest priority.
+    rank: u8
+    submitted_at: u64
+    seq: u64
+    id: str
+}
+
+/// What is left of a job's attempt on a host the daemon lost touch with.
+@derive(Eq, Ord)
+struct Left { id: str, hi: u64 }
+
+struct Inner {
+    hosts: Vec<HostRt>
+    jobs: Map<str, lb.api.Job> = Map.new()
+    order: Vec<str> = []
+    /// Submission sequence per job id (for queue ordering).
+    submit_seq: Map<str, u64> = Map.new()
+    next_seq: u64 = 0
+    /// Queued jobs in the order they are tried.
+    queue: std.BTreeSet<QueueKey> = std.BTreeSet.new()
+    /// Running attempts and the latest order to stop each.
+    stops: Map<str, StopOrder> = Map.new()
+    /// Jobs handed to idle workers, by the worker's id.
+    mail: Map<u64, Assignment> = Map.new()
+    dirty: bool = false
+    /// Log sizes of jobs this daemon has written to, so waiting readers don't have to stat files.
+    log_len: Map<str, u64> = Map.new()
+    /// When queue timeouts were last checked (unix ms).
+    expiry_checked: u64 = 0
+    /// `--secret` values of unfinished jobs, by job id. Only ever in memory: the jobs themselves hold
+    /// [[lb.api.SECRET_MASK]].
+    secrets: Map<str, lb.api.Secrets> = Map.new()
+    /// `secrets` changed since the secret store was last written.
+    secrets_dirty: bool = false
+    /// Jobs that were running when the last daemon stopped: `recover` picks each one up on its host
+    /// again, or runs it again.
+    interrupted: Vec<str> = []
+    /// What became of each job in `interrupted` (`GET /recovery`).
+    recovery: Map<str, lb.api.RecoverState> = Map.new()
+    /// Attempts the daemon lost touch with that still have to be killed. The job doesn't go back to
+    /// that host until they are, so two copies never run there. Saved in left_behind.json, so a
+    /// restart doesn't forget them.
+    cleanups: std.BTreeSet<Left>
+    /// Running attempts, by job id (saved in `attempts.json`).
+    attempts: Map<str, AttemptRt> = Map.new()
+    /// `attempts` changed since it was last saved.
+    attempts_dirty: bool = false
+    /// Counts serializations of `attempts`, so an older one is never saved over a newer one.
+    attempts_seq: u64 = 0
+    /// Most recent snapshot commit per `--here` scope (for incremental deltas).
+    last_snapshots: Map<str, str> = Map.new()
+    /// Shutting down: start nothing new.
+    stopping: bool = false
+    /// Shutting down for a real stop: running jobs are killed, not left for the next daemon.
+    stop_jobs: bool = false
+    /// While shutting down for a restart: until when a job still in its setup (clone, snapshot) may
+    /// finish it, so its command starts and is left running for the next daemon instead of running
+    /// again from the start.
+    setup_deadline: Option<u64> = .None
+    /// Shut down: jobs.json has its final state and is not written again.
+    stopped: bool = false
+    /// Finished jobs already in history.jsonl.
+    in_history: Set<str> = Set.new()
+    /// Lines in history.jsonl of jobs no longer kept.
+    history_dead: u64 = 0
+    /// history.jsonl is written whole at the next save.
+    history_rewrite: bool = false
+    /// Finished jobs to forget at the next save, over [[KEEP_FINISHED_BYTES]].
+    evict: Set<str> = Set.new()
+    /// When finished jobs were last checked for expiry (unix ms).
+    history_checked: u64 = 0
+    /// Hosts drained with `lb drain`, saved in drained.json so they stay drained across restarts
+    /// until `lb enable`.
+    drained: std.BTreeSet<str>
+}
+
+fn Inner.job(inner: Inner, id: str) -> lb.api.Job fails { ApiErr } {
+    inner.jobs.get_cloned(id) ?? fail ApiErr.not_found("job", id)
+}
+
+fn Inner.queue_key(inner: Inner, id: str) -> Option<QueueKey> {
+    let .Some(j) = inner.jobs.get_view(id) else { return .None }
+    let rank: u8 = match j.spec.prio() { .High => 0, .Normal => 1, .Low => 2 }
+    .Some(QueueKey { rank, submitted_at: j.submitted_at, seq: inner.submit_seq.get_cloned(id) ?? std.u64.MAX, id: id.clone() })
+}
+
+/// Put a job into the queue at its place.
+fn Inner.enqueue(mut inner: Inner, id: str) { if inner.queue_key(id) is .Some(k) { let _ = inner.queue.insert(k) } }
+
+fn Inner.dequeue(mut inner: Inner, id: str) { if inner.queue_key(id) is .Some(k) { let _ = inner.queue.remove(k) } }
+
+fn Inner.host_index(inner: Inner, name: str) -> Option<u64> { inner.hosts.find_index({ h => h.cfg.name == name }) }
+
+/// The jobs in `ids` that still exist.
+fn Inner.jobs_of(inner: Inner, ids: [str]) -> Vec<lb.api.Job> {
+    let out: Vec<lb.api.Job> = []
+    for id in ids { if inner.jobs.get_view(id) is .Some(j) { out.push(j.to_owned()) } }
+    out
+}
+
+/// Finished jobs to forget at `now`: those that finished more than `keep_ms` ago, the oldest past
+/// [[KEEP_FINISHED]], and those in `evict`.
+fn Inner.expired(mut inner: Inner, now: u64, keep_ms: u64) -> Vec<str> {
+    let finished: u64 = 0
+    for j in inner.jobs.values_view() { if j.state.is_done() { finished += 1 } }
+    let excess = finished.saturating_sub(KEEP_FINISHED)
+    let out: Vec<str> = []
+    let i: u64 = 0
+    for id in inner.order {
+        let .Some(j) = inner.jobs.get_view(id) else { continue }
+        if !j.state.is_done() { continue }
+        let ended = j.finished_at ?? j.submitted_at
+        if i < excess || now.saturating_sub(ended) > keep_ms || inner.evict.contains(id) { out.push(id.clone()) }
+        i += 1
+    }
+    inner.evict.clear()
+    out
+}
+
+/// When `store.git` was last repacked, and whether snapshots were dropped from it since (their
+/// objects stay until the next repack).
+@derive(Copy)
+struct SnapshotGc { pending: bool = false, last: Option<u64> = .None }
+
+/// A cached look at the disk `state_dir` is on.
+@derive(Copy)
+struct DiskLook { at: u64, free_total_mb: Option<(u64, u64)> }
+
+/// Per host: who may do what at once.
+struct Gate {
+    /// Only one worker at a time finds out what the host's shell can do.
+    detect: std.sync.Semaphore
+    /// Caps concurrent probe/cancel sessions.
+    ctl: std.sync.Semaphore
+    /// One connection at a time sets up the control master, and each job pool's.
+    ctl_master: std.sync.Semaphore
+    mux_masters: Vec<std.sync.Semaphore>
+}
+
+fn Gate.new() -> Gate {
+    Gate {
+        detect: std.sync.Semaphore.new(1)
+        ctl: std.sync.Semaphore.new(CTL_SESSIONS)
+        ctl_master: std.sync.Semaphore.new(1)
+        mux_masters: Vec.from_fn(MUX_LOCKS, { _ => std.sync.Semaphore.new(1) })
+    }
+}
+
+/// Wait for the turn to set up a pool's control master; [[Gate.leave]] ends it.
+fn Gate.enter(g: Gate, mux: lb.transport.Mux) {
+    if mux is .Job(n) { g.mux_masters[n % MUX_LOCKS].acquire(1) } else { g.ctl_master.acquire(1) }
+}
+
+fn Gate.leave(g: Gate, mux: lb.transport.Mux) {
+    if mux is .Job(n) { g.mux_masters[n % MUX_LOCKS].release(1) } else { g.ctl_master.release(1) }
+}
+
+/// Everything the daemon's tasks share. Locks are taken in this order: `history_io`, `inner`,
+/// `attempts_io` or `waiters`.
+pub struct Daemon {
+    pub cfg: lb.config.Config
+    pub state_dir: str
+    /// When this daemon started (unix ms).
+    pub started_ms: u64
+    /// Commands the probe looks for; each one found is a tag on that host.
+    tools: Vec<str>
+    /// Where `--secret` values outlive the daemon (systemd's fd store), or why they can't.
+    secret_store: Result<lb.secretstore.SecretStore, lb.secretstore.NoStore>
+    /// The `secrets_lost` error of a job whose values weren't kept.
+    secrets_lost: str
+    inner: std.sync.Mutex<Inner>
+    /// Who waits for news, and of what (see [[Bell]]).
+    waiters: std.sync.Mutex<Vec<Waiter>>
+    /// Rings when there may be something to dispatch.
+    wake: std.sync.Channel<bool>
+    /// Numbers workers, bells and job ids.
+    seq: std.sync.Atomic<u64>
+    /// Cached `df` result for `state_dir` so `/health` doesn't fork on every call.
+    disk: std.sync.Mutex<Option<DiskLook>>
+    /// Serializes writes into the shared snapshot bare git store.
+    snapshot_gc: std.sync.Mutex<SnapshotGc>
+    /// Held while writing `attempts.json`; holds the `attempts_seq` of the copy on disk.
+    attempts_io: std.sync.Mutex<u64>
+    /// Held through a save of jobs.json and history.jsonl, so a rewrite of history.jsonl never drops
+    /// lines appended meanwhile.
+    history_io: std.sync.Mutex<bool>
+    /// Processes of the open sessions, to kill when the daemon exits.
+    kids: std.sync.Mutex<Set<u64>>
+    gates: Vec<Gate>
+    pool: Pool
+}
+
+fn Daemon.next_seq(d: Daemon) -> u64 { d.seq.fetch_add(1, .Relaxed) }
+fn Daemon.mux_dir(d: Daemon) -> str { "${d.state_dir}/mux" }
+pub fn Daemon.log_path(d: Daemon, id: str) -> str { "${d.state_dir}/logs/$id.log" }
+
+/// Whether `--secret` values outlive this daemon: see [[lb.secretstore.describe]].
+pub fn Daemon.secret_store_status(d: Daemon) -> (str, str) { lb.secretstore.describe(d.secret_store) }
+
+// ---------- news ----------
+
+/// Someone waiting for news of `key`: a job id, `any` job, or a worker (`w:ID`).
+struct Waiter { key: str, id: u64, tx: std.sync.Sink<bool> }
+
+/// Rings when there is news of what it was made for. A ring while nobody waits is kept for the next
+/// wait, so: clear it, look, then wait.
+pub struct Bell { id: u64, ch: std.sync.Channel<bool> }
+
+/// A bell for `key`. Give it back with [[Daemon.unlisten]].
+pub fn Daemon.listen(d: Daemon, key: str) -> Bell {
+    let ch = std.sync.Channel.new<bool>(1)
+    let id = d.next_seq()
+    let w = Waiter { key: key.clone(), id, tx: ch.sink() }
+    d.waiters.with({ mut ws => ws.push_linear(move w) })
+    Bell { id, ch }
+}
+
+pub fn Daemon.unlisten(d: Daemon, move b: Bell) {
+    let Bell { id, ch } = move b
+    d.waiters.with({ mut ws =>
+        let at: Option<u64> = .None
+        for i in 0..ws.len_linear() { if ws[i].id == id { at = .Some(i) } }
+        if at is .Some(i) {
+            // Swap with the last: the order doesn't matter.
+            let Waiter { tx, .. } = ws.remove(i) ?? return
+            std.sync.Sink.release(move tx)
+        }
+    })
+    std.sync.Channel.release(move ch)
+}
+
+/// Forget rings so far: call it before looking, so a change during the look counts.
+pub fn Bell.clear(b: Bell) { while b.ch.try_recv() is .Ok(_) {} }
+
+/// Wait up to `ns` for a ring.
+pub fn Bell.wait(b: Bell, ns: u64) -> bool { b.ch.recv_timeout(ns) is .Ok(_) }
+
+fn Daemon.ring(d: Daemon, key: str) {
+    d.waiters.with({ mut ws =>
+        for i in 0..ws.len_linear() { if ws[i].key == key { let _ = ws[i].tx.try_send(true) } }
+    })
+}
+
+/// There is news of a job: tell those waiting for it, or for any job.
+fn Daemon.news(d: Daemon, id: str) {
+    d.waiters.with({ mut ws =>
+        for i in 0..ws.len_linear() {
+            if ws[i].key == id || ws[i].key == "any" { let _ = ws[i].tx.try_send(true) }
+        }
+    })
+}
+
+fn Daemon.wake_up(d: Daemon) { let _ = d.wake.try_send(true) }

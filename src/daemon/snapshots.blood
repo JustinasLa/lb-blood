@@ -1,0 +1,387 @@
+/// The `--here` snapshots kept on the daemon: a bare git store (`snapshots/store.git`) with a ref per
+/// snapshot, and the packs that were uploaded whole.
+namespace lb.daemon
+
+const SNAPSHOT_TTL: u64 = 24 * 3600 * SEC
+/// Snapshots used this recently are never dropped to get under the cap: a job for one may be on its
+/// way.
+const SNAPSHOT_GRACE: u64 = 600 * SEC
+const SNAPSHOT_GC_EVERY: u64 = 1800 * SEC
+
+/// Where an uploaded snapshot's full pack is cached.
+pub fn Daemon.snapshot_path(d: Daemon, id: str) -> str fails { ApiErr } {
+    if !lb.snapshot.is_commit_id(id) { fail ApiErr.bad("${lb.debug_str(id)} is not a snapshot id") }
+    "${d.state_dir}/snapshots/$id.pack"
+}
+
+fn Daemon.store_dir(d: Daemon) -> str { "${d.state_dir}/snapshots/store.git" }
+fn Daemon.ref_path(d: Daemon, id: str) -> str { "${d.store_dir()}/refs/lb/$id" }
+
+fn Daemon.snapshot_exists(d: Daemon, id: str) -> bool needs { std.sys.Fs } fails { ApiErr } {
+    let pack = d.snapshot_path(id)?
+    exists(d.ref_path(id)) || exists(pack)
+}
+
+fn Daemon.ensure_store(d: Daemon) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let store = d.store_dir()
+    if !exists("$store/HEAD") {
+        std.sys.Fs.make_dir_all("$store/objects/pack")?
+        std.sys.Fs.make_dir_all("$store/refs/lb")?
+        std.sys.Fs.write_atomic("$store/HEAD", "ref: refs/heads/lb\n")?
+        std.sys.Fs.write_atomic("$store/config", "[core]\n\trepositoryformatversion = 0\n\tbare = true\n")?
+    }
+    store
+}
+
+/// Is the snapshot here? Marks it as recently used if so.
+pub fn Daemon.has_snapshot(d: Daemon, id: str, scoped: Option<str>) -> bool needs { std.sys.Fs } fails { ApiErr } {
+    let pack = d.snapshot_path(id)?
+    let found = touch(d.ref_path(id)) || touch(pack)
+    if found && exists(d.ref_path(id)) { d.remember_snapshot(id, scoped) }
+    found
+}
+
+/// `id` is the latest snapshot of `scoped`, for the next one to be sent as a delta.
+fn Daemon.remember_snapshot(d: Daemon, id: str, scoped: Option<str>) {
+    if scoped is .Some(s) {
+        if lb.config.is_safe_name(s) { d.inner.with({ mut inner => inner.last_snapshots.insert(s.clone(), id.clone()) }) }
+    }
+}
+
+fn touch(path: str) -> bool needs { std.sys.Fs } {
+    exists(path) && (try std.sys.Fs.set_times(path, .Omit, .Now)) is .Ok(_)
+}
+
+/// Most recent snapshot stored for `scoped`, if it is still in `store.git`.
+pub fn Daemon.last_snapshot_for(d: Daemon, scoped: str) -> Option<str> needs { std.sys.Fs } {
+    let id: Option<str> = d.inner.with({ mut inner => inner.last_snapshots.get_cloned(scoped) })
+    if id is .Some(i) { if exists(d.ref_path(i)) { return .Some(i.clone()) } }
+    .None
+}
+
+/// Index an uploaded snapshot pack (full or delta against `base`) into the daemon's shared bare git
+/// store, so future uploads and worker transfers can send only changed objects.
+pub fn Daemon.store_snapshot(d: Daemon, id: str, tmp_pack: str, base: Option<str>, scoped: Option<str>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ApiErr } {
+    let full_pack = d.snapshot_path(id)?
+    if base is .Some(b) {
+        if !lb.snapshot.is_commit_id(b) { fail ApiErr.bad("${lb.debug_str(b)} is not a base snapshot id") }
+    }
+    d.snapshot_gc.with({ mut _ => d.store_locked(id, tmp_pack, base, full_pack)? })
+    d.remember_snapshot(id, scoped)
+}
+
+fn Daemon.store_locked(d: Daemon, id: str, tmp_pack: str, base: Option<str>, full_pack: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ApiErr } {
+    if base is .Some(b) {
+        if !exists(d.ref_path(b)) { fail ApiErr.new(409, "missing_base", "base snapshot $b is not in the daemon store") }
+    }
+    let store = d.ensure_store() catch { e => fail ApiErr.io("cannot create snapshot store: ${lb.transport.io_text(e)}") }
+    if !exists(tmp_pack) { fail ApiErr.bad("cannot read pack: No such file or directory (os error 2)") }
+    let index = lb.transport.run_on_file(std.sys.Command {
+        args: ["-C", store.clone(), "index-pack", "--stdin"], stdout: .Null, ..std.sys.command("git")
+    }, tmp_pack) catch {
+        e => fail ApiErr.bad("cannot run git index-pack: ${lb.transport.io_text(e)}")
+    }
+    if !(index.status is .Code(0)) { fail ApiErr.bad("bad snapshot pack: ${index.stderr.trim()}") }
+    if !git_quiet(["-C", store.clone(), "cat-file", "-e", "$id^{commit}"]) {
+        fail ApiErr.bad("snapshot pack does not contain commit $id")
+    }
+    std.sys.Fs.write_atomic(d.ref_path(id), "$id\n") catch {
+        e => fail ApiErr.io("cannot store snapshot ref: ${lb.transport.io_text(e)}")
+    }
+    if base is .None {
+        // Keep standalone packs for zero-fork streaming to fresh hosts.
+        std.sys.Fs.rename(tmp_pack, full_pack) ?? ()
+    } else {
+        let _ = remove(tmp_pack)
+    }
+}
+
+/// Run git with no output; true if it exits 0.
+fn git_quiet(move args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.Command { args, stdout: .Null, stderr: .Null, ..std.sys.command("git") }
+    let out: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    out is .Some(_)
+}
+
+/// Delete snapshots no queued or running job needs: those unused for `ttl`, then, while the snapshots
+/// take more than `max_bytes`, the least recently used ones (down to 80% of it, so the next sweeps
+/// have room). Snapshots dropped from `store.git` are freed by a repack, which runs at once after
+/// going over the cap and otherwise at most every [[SNAPSHOT_GC_EVERY]]. Uploads wait for the sweep.
+fn Daemon.sweep_snapshots(d: Daemon, ttl: u64, max_bytes: u64) needs { State, std.sys.Process } {
+    d.snapshot_gc.with({ mut gc => d.sweep_locked(ttl, max_bytes, mut gc) })
+}
+
+/// A snapshot nothing needs.
+struct Unused {
+    id: str
+    /// How long since it was last used.
+    idle: u64
+    /// The size of its full pack, if kept.
+    pack: Option<u64> = .None
+    /// Whether store.git has it.
+    in_store: bool = false
+}
+
+fn note_unused(mut all: Vec<Unused>, id: str, idle: u64, pack: Option<u64>, in_store: bool) {
+    if all.find_index({ u => u.id == id }) is .Some(i) {
+        all[i].idle = std.num.min(all[i].idle, idle)
+        if pack is .Some(_) { all[i].pack = pack }
+        if in_store { all[i].in_store = true }
+    } else {
+        all.push(Unused { id: id.clone(), idle, pack, in_store })
+    }
+}
+
+fn Daemon.sweep_locked(d: Daemon, ttl: u64, max_bytes: u64, mut gc: SnapshotGc) needs { State, std.sys.Process } {
+    let dir = "${d.state_dir}/snapshots"
+    let store = d.store_dir()
+    let wanted: Set<str> = d.inner.with({ mut inner =>
+        let ids: Set<str> = Set.new()
+        for j in inner.jobs.values_view() {
+            if !j.state.is_done() { if j.spec.snapshot is .Some(s) { ids.insert(s.clone()) } }
+        }
+        ids
+    })
+    // A plain `git gc` (older daemons) moved the refs into packed-refs, where nothing looks for them,
+    // so their objects stayed for good.
+    if remove("$store/packed-refs") { gc.pending = true }
+    let unused: Vec<Unused> = []
+    let packs: u64 = 0
+    for e in list(dir) {
+        let path = "$dir/${e.name}"
+        let st = std.sys.Fs.stat(path) ?? continue
+        if st.kind is .Dir { continue }
+        let id = e.name[..std.text.find(e.name, ".") ?? e.name.len()].clone()
+        let idle = idle_ns(st)
+        if !wanted.contains(id) && idle > ttl {
+            remove(path)
+            continue
+        }
+        packs += st.len
+        if !wanted.contains(id) && e.name == "$id.pack" { note_unused(mut unused, id, idle, .Some(st.len), false) }
+    }
+    let in_store: u64 = 0
+    for e in list("$store/refs/lb") {
+        let path = "$store/refs/lb/${e.name}"
+        let st = std.sys.Fs.stat(path) ?? continue
+        let idle = idle_ns(st)
+        if !wanted.contains(e.name) && idle > ttl {
+            if remove(path) { gc.pending = true }
+            continue
+        }
+        in_store += 1
+        if !wanted.contains(e.name) { note_unused(mut unused, e.name, idle, .None, true) }
+    }
+    let total = packs + dir_bytes(store)
+    if total > max_bytes && gc.pending {
+        // What expired may be enough once it is really gone.
+        gc_store(store, mut gc)
+        total = packs + dir_bytes(store)
+    }
+    let over = total > max_bytes
+    if over {
+        // store.git shares objects between snapshots: count each one as an equal part of it, until a
+        // repack shows what was freed.
+        let share = dir_bytes(store) / std.num.max(in_store, 1)
+        let goal = max_bytes / 5 * 4
+        unused.sort_by_key({ u => std.u64.MAX - u.idle })
+        for u in unused {
+            if total <= goal { break }
+            if u.idle < SNAPSHOT_GRACE { continue }
+            if u.pack is .Some(n) { if remove("$dir/${u.id}.pack") { total = total.saturating_sub(n) } }
+            if u.in_store && remove("$store/refs/lb/${u.id}") {
+                total = total.saturating_sub(share)
+                gc.pending = true
+            }
+        }
+        if total > max_bytes {
+            warn("--here snapshots take about ${total / (1024 * 1024)} MB, over snapshot_max_gb, and the rest are in use or were used in the last ${SNAPSHOT_GRACE / SEC / 60} minutes")
+        }
+    }
+    let due = if gc.last is .Some(t) { std.sys.Clock.now() - t >= SNAPSHOT_GC_EVERY } else { true }
+    if gc.pending && (over || due) { gc_store(store, mut gc) }
+}
+
+/// How long ago a file last changed.
+fn idle_ns(st: std.sys.Stat) -> u64 needs { std.sys.Clock } {
+    let age = std.time.wall_ns() - st.modified.ns
+    if age > 0 { age.to_u64() } else { 0 }
+}
+
+/// Total size of the files under `dir`.
+fn dir_bytes(dir: str) -> u64 needs { std.sys.Fs } {
+    let sum: u64 = 0
+    for e in list(dir) { sum += if e.kind is .Dir { dir_bytes("$dir/${e.name}") } else { file_len("$dir/${e.name}") } }
+    sum
+}
+
+/// Repack the snapshot store, dropping objects no snapshot ref reaches. The caller holds the lock on
+/// it: with `--prune=now`, a pack being indexed would go too.
+fn gc_store(store: str, mut gc: SnapshotGc) needs { std.sys.Process, std.sys.Clock } {
+    // Refs stay files: lb looks for each snapshot's ref by its path.
+    let _ = git_quiet(["-C", store.clone(), "-c", "gc.packRefs=false", "gc", "--prune=now", "-q"])
+    gc = SnapshotGc { pending: false, last: .Some(std.sys.Clock.now()) }
+}
+
+/// Stream a snapshot pack to a worker. If `base` is given and in the daemon's shared store, packs only
+/// the changed objects.
+fn send_snapshot(d: Daemon, mut sess: lb.worker.Session, commit: str, base: Option<str>)
+    needs { World } fails { std.sys.IoError } {
+    let have = exists(d.ref_path(commit))
+    if base is .Some(b) {
+        if b != commit && lb.snapshot.is_commit_id(b) && exists(d.ref_path(b)) && have {
+            if (try lb.snapshot.pack(d.store_dir(), commit, .Some(b.clone()))) is .Ok(pack) { return send_bytes(mut sess, pack)? }
+        }
+    }
+    if (try d.snapshot_path(commit)) is .Ok(path) {
+        if exists(path) { return sess.send_file(path)? }
+    }
+    if have {
+        if (try lb.snapshot.pack(d.store_dir(), commit, .None)) is .Ok(pack) { return send_bytes(mut sess, pack)? }
+    }
+    sess.send("0\n")?
+}
+
+/// Send raw bytes to a worker that reads them with `head -c`: its length line, then the data as
+/// base64 lines (see [[lb.script.data_lines]]).
+fn send_bytes(mut sess: lb.worker.Session, data: [u8]) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    sess.send("${lb.script.data_len(data.len())}\n")?
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.num.min(at + 48 * lb.script.DATA_LINE, data.len())
+        sess.send(lb.script.data_lines(data[at..end]))?
+        at = end
+    }
+}
+
+// ---------- `--out` ----------
+
+/// Where a job's `--out` files are kept until the CLI fetches them.
+fn Daemon.out_path(d: Daemon, id: str) -> str { "${d.state_dir}/out/$id.tar" }
+
+/// The job's `--out` archive, if it has one that wasn't fetched yet.
+pub fn Daemon.out_file(d: Daemon, id: str) -> str needs { std.sys.Fs } fails { ApiErr } {
+    let _ = d.job(id)?
+    let p = d.out_path(id)
+    if !exists(p) {
+        fail ApiErr.new(404, "not_found", "job $id has no --out files here (none matched, already fetched, or older than a day)")
+    }
+    p
+}
+
+/// Forget a job's `--out` archive (the CLI has it now).
+pub fn Daemon.delete_out(d: Daemon, id: str) needs { std.sys.Fs } fails { ApiErr } {
+    let _ = remove(d.out_file(id)?)
+}
+
+/// Delete `--out` archives older than `ttl`.
+fn Daemon.sweep_out(d: Daemon, ttl: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let dir = "${d.state_dir}/out"
+    for e in list(dir) {
+        let st = std.sys.Fs.stat("$dir/${e.name}") ?? continue
+        if idle_ns(st) > ttl { remove("$dir/${e.name}") }
+    }
+}
+
+/// `--out` files arriving as base64 lines (raw or gzipped tar); written to `<path>.part` and moved to
+/// `path` when complete.
+struct OutRecv {
+    /// Between the marker that begins the files and the one that ends them.
+    open: bool = false
+    path: str = ""
+    fd: Option<std.os.Fd> = .None
+    gzip: bool = false
+    gz: std.compress.gzip.Decoder = new_decoder()
+    bytes: u64 = 0
+    error: Option<str> = .None
+}
+
+/// Room for one step of unpacking.
+const UNPACK_STEP: u64 = 1024 * 1024
+
+/// [[OutRecv.store]] has the limit.
+fn new_decoder() -> std.compress.gzip.Decoder {
+    std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX })
+}
+
+fn OutRecv.begin(mut o: OutRecv, path: str, gzip: bool) needs { std.sys.Fs } {
+    if o.open { let _ = try o.finish(-1) }
+    o.open = true
+    o.path = path.clone()
+    o.gzip = gzip
+    o.gz = new_decoder()
+    o.bytes = 0
+    o.error = .None
+    match try std.sys.Fs.open("$path.part", .Truncate) {
+        .Ok(fd) => put_fd(mut o.fd, .Some(move fd))
+        .Err(e) => o.error = .Some("cannot store files: ${lb.transport.io_text(e)}")
+    }
+}
+
+/// Replace an open file, closing the old one.
+fn put_fd(mut slot: Option<std.os.Fd>, move fd: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move std.mem.replace(mut slot, move fd) { .Some(old) => std.sys.Fs.close_quiet(move old), .None => {} }
+}
+
+fn OutRecv.add(mut o: OutRecv, line: str) needs { std.sys.Fs } {
+    if !o.open || o.error is .Some(_) { return }
+    try {
+        let raw = std.enc.base64_decode_vec(line.trim(), .Standard) catch { e => fail lb.Fail.new("damaged data: $e") }
+        o.take(raw)?
+    } catch { e => o.error = .Some(e.msg) }
+}
+
+fn OutRecv.take(mut o: OutRecv, raw: [u8]) needs { std.sys.Fs } fails { lb.Fail } {
+    if !o.gzip { return o.store(raw)? }
+    // One push takes all of `raw`, but may leave output for later calls with nothing more to add.
+    let out: Vec<u8> = []
+    let _ = o.gz.push_bounded(raw, UNPACK_STEP, mut out) catch { e => fail lb.Fail.new("damaged gzip data: $e") }
+    while !out.is_empty() {
+        o.store(out)?
+        out.clear()
+        let _ = o.gz.push_bounded([], UNPACK_STEP, mut out) catch { e => fail lb.Fail.new("damaged gzip data: $e") }
+    }
+}
+
+fn OutRecv.store(mut o: OutRecv, bytes: [u8]) needs { std.sys.Fs } fails { lb.Fail } {
+    o.bytes = o.bytes.saturating_add(bytes.len())
+    if o.bytes > lb.outfiles.MAX_OUT { fail lb.Fail.new("over the limit of ${lb.outfiles.MAX_OUT} bytes; nothing kept") }
+    if o.fd is .Some(fd) {
+        std.sys.Fs.write_all(fd, bytes) catch { e => fail lb.Fail.new("cannot store files: ${lb.transport.io_text(e)}") }
+    }
+}
+
+/// Keep the archive if tar exited 0 and every line arrived intact. Returns its size.
+fn OutRecv.finish(mut o: OutRecv, tar_rc: i32) -> u64 needs { std.sys.Fs } fails { lb.Fail } {
+    let done = try o.complete(tar_rc)
+    o.open = false
+    put_fd(mut o.fd, .None)
+    if done is .Ok(_) {
+        match try std.sys.Fs.rename("${o.path}.part", o.path) {
+            .Ok(_) => return o.bytes
+            .Err(e) => done = .Err(lb.Fail.new("cannot store files: ${lb.transport.io_text(e)}"))
+        }
+    }
+    remove("${o.path}.part")
+    done?
+    0
+}
+
+fn OutRecv.complete(mut o: OutRecv, tar_rc: i32) needs { std.sys.Fs } fails { lb.Fail } {
+    if o.error is .Some(e) { fail lb.Fail.new(e.clone()) }
+    if tar_rc != 0 { fail lb.Fail.new("tar failed (exit $tar_rc); see the lines above") }
+    while o.gzip && !o.gz.is_finished() {
+        let out: Vec<u8> = []
+        let _ = o.gz.finish_bounded(UNPACK_STEP, mut out) catch { e => fail lb.Fail.new("damaged gzip data: $e") }
+        o.store(out)?
+    }
+}
+
+fn OutRecv.close(move o: OutRecv) needs { std.sys.Fs } {
+    // The attempt ended in the middle of sending them.
+    if o.open { let _ = try o.finish(-1) }
+    let OutRecv { fd, .. } = move o
+    match move fd { .Some(f) => std.sys.Fs.close_quiet(move f), .None => {} }
+}

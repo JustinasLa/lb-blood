@@ -1,0 +1,719 @@
+/// HTTP JSON API served by `lb serve`.
+namespace lb.server
+
+/// Most log bytes in one `/watch` answer.
+const WATCH_BYTES: u64 = 2 * 1024 * 1024
+/// Most bytes in the body of a request, but for a snapshot's.
+const MAX_BODY: u64 = 2 * 1024 * 1024
+/// Read and write this much at a time.
+const PIECE: u64 = 256 * 1024
+/// How long a connection may do nothing, in seconds: each one holds a thread.
+const IDLE_SECS: u64 = 90
+/// A connection closed in the middle of an upload is read on for this much, so the answer reaches
+/// a client that is still sending.
+const DISCARD: u64 = 64 * 1024 * 1024
+/// Headers of a request: many more than any client of ours sends.
+const LIMITS: http.ConnLimits = http.ConnLimits { max_head: 65_536, max_headers: 100 }
+
+/// `setsockopt`, for the time limits on connections. `main` provides it.
+@target(os: "linux")
+pub shareable extern service Sock {
+    fn setsockopt(fd: i32, level: i32, name: i32, @ptr value: [u8], len: u32) -> i32 fails { std.os.Errno } = "setsockopt";
+}
+
+/// What serving a connection takes.
+bundle Serve = { std.sys.Fs, std.sys.Clock, std.Log, std.sys.Process, std.sys.Random, std.sys.Net }
+
+struct Req {
+    method: http.Method
+    /// The path's parts, still percent-encoded.
+    path: Vec<str>
+    query: Vec<(str, str)>
+    host: Option<str>
+    auth: Vec<u8>
+    content_type: str
+}
+
+/// The body of a request, read as it is needed.
+struct Body {
+    left: u64
+    chunks: Option<http.ChunkedDecoder>
+    /// The client waits for a word before it sends the body.
+    expects: bool
+}
+
+struct Resp {
+    status: u16
+    headers: Vec<(str, str)> = []
+    body: Vec<u8> = []
+    /// Send this file instead of `body`.
+    file: Option<str> = .None
+}
+
+fn Resp.with(move r: Resp, name: str, value: str) -> Resp {
+    r.headers.push((name.clone(), value.clone()))
+    r
+}
+
+fn text(status: u16, msg: str) -> Resp {
+    Resp { status, body: bytes(msg) }.with("content-type", "text/plain; charset=utf-8")
+}
+
+fn json<T: std.Json>(status: u16, v: T) -> Resp {
+    Resp { status, body: bytes(std.json.encode(v)) }.with("content-type", "application/json")
+}
+
+fn bytes(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    b.to_vec()
+}
+
+fn refusal(e: lb.daemon.ApiErr) -> Resp { json(e.status, lb.api.ApiError { error: e.msg.clone(), code: e.code.clone() }) }
+
+// ---------- one connection ----------
+
+/// Answer the requests of one connection until it closes.
+pub fn serve_conn(d: lb.daemon.Daemon, raw: i32) needs { Serve } {
+    let fd = std.os.from_raw(raw)
+    defer std.sys.Net.close_quiet(move fd)
+    // A client that is gone needs no answer.
+    let _ = try talk(d, fd)
+}
+
+fn talk(d: lb.daemon.Daemon, fd: std.os.Fd) needs { Serve } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    let scan: u64 = 0
+    let dates = http.DateCache.new()
+    loop {
+        match http.next_head(rx.view_of(), mut scan, LIMITS) {
+            .More => if std.sys.Net.recv_upto(fd, mut rx, PIECE)? == 0 { return }
+            .Refused { status, .. } => return send_head(fd, Resp { status }, 0, true, mut dates)?
+            .Whole { head, end } => {
+                let req = request(rx.view_of(), head)
+                let body = Body {
+                    left: head.content_length
+                    chunks: if head.chunked { .Some(http.ChunkedDecoder.new()) } else { .None }
+                    expects: head.expect_continue
+                }
+                rx.consume(end)
+                scan = 0
+                let r = answer(d, req, fd, mut rx, mut body)
+                // hyper, too, only goes on when all of the request has been read.
+                let close = !head.keep_alive || !body.is_done()
+                send(fd, r, req.method is .Head, close, mut dates)?
+                if close {
+                    if !body.is_done() { discard(fd, mut rx)? }
+                    return
+                }
+            }
+        }
+    }
+}
+
+fn request(rx: [u8], head: http.RequestHead) -> Req {
+    let path: Vec<str> = []
+    let whole = http.path(rx, head)
+    if whole.starts_with("/") {
+        let parts = whole[1..].clone()
+        for p in parts.split("/") { path.push(p.clone()) }
+    }
+    let auth = header(rx, head, "authorization")
+    Req {
+        method: head.method
+        path
+        query: http.Form.parse(http.query_text(rx, head))
+        host: if header(rx, head, "host") is .Some(h) { .Some(printable(h)) } else { .None }
+        auth: auth ?? []
+        content_type: printable(header(rx, head, "content-type") ?? [])
+    }
+}
+
+fn header(rx: [u8], head: http.RequestHead, name: str) -> Option<Vec<u8>> {
+    let s = http.header(rx, head, name) catch { std.NotFound {} => return .None }
+    let at = s.off.to_u64()
+    .Some(rx[at..at + s.len.to_u64()].to_vec())
+}
+
+/// A header's text, or `?` when it holds more than visible ASCII.
+fn printable(b: [u8]) -> str {
+    for c in b { if (c < 0x20 && c != 9) || c >= 0x7f { return "?" } }
+    std.bytes.to_str(b) ?? "?"
+}
+
+fn Body.is_done(b: Body) -> bool { if b.chunks is .Some(c) { c.is_done() } else { b.left == 0 } }
+
+/// Add the next piece of the body to `out`; false when there is no more.
+fn Body.read(mut b: Body, fd: std.os.Fd, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes) -> bool
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    if b.is_done() { return false }
+    if b.expects {
+        b.expects = false
+        if rx.len() == 0 { std.sys.Net.send(fd, b"HTTP/1.1 100 Continue\r\n\r\n")? }
+    }
+    if rx.len() == 0 && std.sys.Net.recv_upto(fd, mut rx, PIECE)? == 0 { fail std.sys.io(.UnexpectedEof, "") }
+    match b.chunks.clone() {
+        .None => {
+            let n = std.num.min(b.left, rx.len())
+            out.push_bytes(rx.view_of()[..n])
+            rx.consume(n)
+            b.left -= n
+        }
+        .Some(chunks) => {
+            let c = chunks
+            let used = c.feed(rx.view_of(), mut out) catch { _ => fail std.sys.io(.Invalid, "") }
+            rx.consume(used)
+            // Part of a chunk's header: it needs more to go on.
+            if used == 0 && std.sys.Net.recv_upto(fd, mut rx, PIECE)? == 0 { fail std.sys.io(.UnexpectedEof, "") }
+            b.chunks = .Some(c)
+        }
+    }
+    true
+}
+
+/// Read what the client still sends, so closing the connection doesn't take the answer with it.
+fn discard(fd: std.os.Fd, mut rx: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.shutdown_write(fd)?
+    let sum: u64 = 0
+    while sum < DISCARD {
+        rx.clear()
+        let n = std.sys.Net.recv_upto(fd, mut rx, PIECE)?
+        if n == 0 { return }
+        sum += n
+    }
+}
+
+fn reason(status: u16) -> str {
+    match status {
+        200 => "OK"
+        201 => "Created"
+        204 => "No Content"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        409 => "Conflict"
+        413 => "Payload Too Large"
+        415 => "Unsupported Media Type"
+        422 => "Unprocessable Entity"
+        431 => "Request Header Fields Too Large"
+        500 => "Internal Server Error"
+        501 => "Not Implemented"
+        503 => "Service Unavailable"
+        _ => "Unknown"
+    }
+}
+
+fn send_head(fd: std.os.Fd, r: Resp, len: u64, close: bool, mut dates: http.DateCache) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, head_of(r, len, close, mut dates).view_of())?
+}
+
+fn head_of(r: Resp, len: u64, close: bool, mut dates: http.DateCache) -> std.bytes.Bytes needs { std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 ${r.status} ${reason(r.status)}\r\n")
+    for h in r.headers { out.push_str("${h.0}: ${h.1}\r\n") }
+    if r.status != 204 { out.push_str("content-length: $len\r\n") }
+    if close { out.push_str("connection: close\r\n") }
+    // `Date: ...\r\n`
+    let now = dates.now()
+    out.push_bytes(now.date)
+    out.push_str("\r\n")
+    out
+}
+
+fn send(fd: std.os.Fd, r: Resp, head_only: bool, close: bool, mut dates: http.DateCache) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    if r.file is .Some(path) {
+        let f = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move f)
+        let len = std.sys.Fs.size(f)?
+        send_head(fd, r, len, close, mut dates)?
+        if !head_only { send_file(fd, f, len)? }
+        return
+    }
+    let out = head_of(r, r.body.len(), close, mut dates)
+    if !head_only { out.push_bytes(r.body) }
+    std.sys.Net.send(fd, out.view_of())?
+}
+
+fn send_file(fd: std.os.Fd, f: std.os.Fd, len: u64) needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < len {
+        buf.clear()
+        let n = std.sys.Fs.read_at(f, at, std.num.min(PIECE, len - at), mut buf)?
+        // Closing the connection tells the client it doesn't have all of it.
+        if n == 0 { fail std.sys.io(.UnexpectedEof, "") }
+        std.sys.Net.send(fd, buf.view_of())?
+        at += n
+    }
+}
+
+// ---------- who may ask ----------
+
+/// Every answer carries the version, a 401 too.
+fn answer(d: lb.daemon.Daemon, req: Req, fd: std.os.Fd, mut rx: std.bytes.Bytes, mut body: Body) -> Resp needs { Serve } {
+    let r = if refused(d, req) is .Some(e) { refusal(e) }
+        else { route(d, req, fd, mut rx, mut body) catch { e => refusal(e) } }
+    let build = lb.version.build() ?? lb.version.UNKNOWN.clone()
+    // `LB_BUILD` set by hand at build time could hold anything.
+    if printable(build) == "?" { build = lb.version.UNKNOWN.clone() }
+    r.with(lb.api.HDR_VERSION, lb.version.SEMVER).with(lb.api.HDR_BUILD, build)
+}
+
+/// Constant-time comparison so the token can't be guessed byte by byte.
+fn token_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    let acc: u8 = 0
+    for i in 0..a.len { acc = acc | (a[i] ^ b[i]) }
+    acc == 0
+}
+
+/// Whether a request's Host names the daemon without DNS: `localhost` or an IP address, with or
+/// without a port. A missing Host passes (browsers always send one).
+///
+/// Without a token, this is what keeps web pages out: a page can't send the token, but through DNS
+/// rebinding it can make its own domain point at 127.0.0.1 and then post jobs as a same-origin
+/// request. The Host of such a request is still that domain.
+fn local_host_header(host: Option<str>) -> bool {
+    let .Some(host) = host else { return true }
+    let name = if host.starts_with("[") {
+        let end = host.find("]") catch { std.NotFound {} => return false }
+        let port = host[end + 1..]
+        if port != "" && !port.starts_with(":") { return false }
+        host[1..end].clone()
+    } else if (try host.rfind(":")) is .Ok(at) { host[..at].clone() } else { host.clone() }
+    name.eq_ignore_ascii_case("localhost") || (try std.sys.IpAddr.parse(name)) is .Ok(_)
+}
+
+fn refused(d: lb.daemon.Daemon, req: Req) -> Option<lb.daemon.ApiErr> {
+    let token = d.cfg.token ?? ""
+    if token == "" {
+        if local_host_header(req.host) { return .None }
+        return .Some(lb.daemon.ApiErr {
+            status: 403
+            code: "bad_host"
+            msg: "this daemon has no token, so it only answers requests addressed to 127.0.0.1, [::1] or localhost, not ${lb.debug_str(req.host ?? "")} (this keeps web pages out). Use --url http://127.0.0.1:PORT, or set `token` in the config"
+        })
+    }
+    if req.path.len() == 1 && req.path[0] == "health" { return .None }
+    let given: Vec<u8> = if req.auth.len() >= 7 && req.auth[..7].eq(b"Bearer ") { req.auth[7..].to_vec() } else { [] }
+    if token_eq(given, token) { return .None }
+    .Some(lb.daemon.ApiErr { status: 401, code: "unauthorized", msg: "missing or wrong bearer token (set LB_TOKEN or `token` in the config)" })
+}
+
+// ---------- routes ----------
+
+/// The methods a path takes, as `Allow` lists them; empty for a path there is none of.
+fn allowed(p: Vec<str>) -> str {
+    let n = p.len()
+    if n == 0 || n > 3 { return "" }
+    if n == 1 {
+        return match p[0] {
+            "health" | "hosts" | "recovery" => "GET,HEAD"
+            "jobs" => "POST,GET,HEAD"
+            "watch" => "POST"
+            _ => ""
+        }
+    }
+    if p[1] == "" { return "" }
+    if n == 2 {
+        return match p[0] {
+            "jobs" => if p[1] == "batch" { "POST" } else { "GET,HEAD" }
+            "snapshots" => "PUT,GET,HEAD"
+            _ => ""
+        }
+    }
+    match p[0] {
+        "jobs" => match p[2] {
+            "log" => "GET,HEAD"
+            "cancel" => "POST"
+            "out" => "GET,HEAD,DELETE"
+            _ => ""
+        }
+        "hosts" => match p[2] { "drain" | "enable" => "POST", _ => "" }
+        _ => ""
+    }
+}
+
+fn route(d: lb.daemon.Daemon, req: Req, fd: std.os.Fd, mut rx: std.bytes.Bytes, mut body: Body) -> Resp needs { Serve } fails { lb.daemon.ApiErr } {
+    let methods = allowed(req.path)
+    if methods == "" { return Resp { status: 404 } }
+    if !methods.split(",").contains(req.method.name()) { return Resp { status: 405 }.with("allow", methods) }
+    let p = req.path
+    let id = ""
+    if p.len() > 1 {
+        if (try std.enc.push_percent_decode(mut id, p[1])).is_err() {
+            return text(400, "Invalid URL: Invalid UTF-8 in `${if p[0] == "hosts" { "name" } else { "id" }}`")
+        }
+    }
+    if p.len() == 1 {
+        return match p[0] {
+            "health" => health(d)
+            "hosts" => json(200, d.hosts())
+            "recovery" => json(200, d.recovery())
+            "watch" => watch(d, req, fd, mut rx, mut body)?
+            _ => if req.method is .Post { submit(d, req, fd, mut rx, mut body)? } else { list_jobs(d, req) }
+        }
+    }
+    if p[0] == "snapshots" {
+        return if req.method is .Put { put_snapshot(d, id, req, fd, mut rx, mut body)? } else { get_snapshot(d, id, req)? }
+    }
+    if p[0] == "hosts" { return json(200, d.set_enabled(id, p[2] == "enable")?) }
+    if p.len() == 2 { return if req.method is .Post { submit_batch(d, req, fd, mut rx, mut body)? } else { get_job(d, id, req)? } }
+    match p[2] {
+        "log" => get_log(d, id, req)?
+        "cancel" => json(200, d.cancel(id)?)
+        _ => {
+            if req.method is .Delete {
+                d.delete_out(id)?
+                return Resp { status: 204 }
+            }
+            get_out(d, id)?
+        }
+    }
+}
+
+/// What a query parameter or a body that can't be read is answered with, as axum words it.
+struct Unread { resp: Resp }
+
+fn Req.param(r: Req, name: str) -> Option<str> { http.Form.get_cloned(r.query, name) }
+
+/// The whole number in the query parameter `name`.
+fn Req.number(r: Req, name: str) -> Option<u64> fails { Unread } {
+    let .Some(s) = r.param(name) else { return .None }
+    let given: u64 = 0
+    for q in r.query { if q.0 == name { given += 1 } }
+    if given > 1 { fail Unread { resp: text(400, "Failed to deserialize query string: duplicate field `$name`") } }
+    let why = if s == "" { "cannot parse integer from empty string" } else { "invalid digit found in string" }
+    let digits = if s.starts_with("+") && s.len() > 1 { s[1..].clone() } else { s.clone() }
+    let all = !digits.is_empty()
+    for c in digits.chars() { if c < '0' || c > '9' { all = false } }
+    if all {
+        let n: Option<u64> = try digits.parse_u64()
+        if n is .Some(_) { return n }
+        why = "number too large to fit in target type"
+    }
+    fail Unread { resp: text(400, "Failed to deserialize query string: $name: $why") }
+}
+
+/// The body as JSON.
+fn read_json<T: std.Json>(req: Req, fd: std.os.Fd, mut rx: std.bytes.Bytes, mut body: Body) -> T needs { std.sys.Net } fails { Unread } {
+    let end = req.content_type.find(";") ?? req.content_type.len()
+    let kind = req.content_type[..end].trim().lower()
+    if kind != "application/json" && !(kind.starts_with("application/") && kind.ends_with("+json")) {
+        fail Unread { resp: text(415, "Expected request with `Content-Type: application/json`") }
+    }
+    let data = std.bytes.Bytes.new()
+    let too_large = body.left > MAX_BODY
+    while !too_large {
+        let more = body.read(fd, mut rx, mut data) catch { e => fail Unread { resp: text(400, "Failed to buffer the request body: ${lb.transport.io_text(e)}") } }
+        if !more { break }
+        too_large = data.len() > MAX_BODY
+    }
+    if too_large { fail Unread { resp: text(413, "Failed to buffer the request body: length limit exceeded") } }
+    std.json.decode_bytes<T>(data.view_of()) catch {
+        e => {
+            let is_json = (try std.json.decode_bytes<std.json.Value>(data.view_of())) is .Ok(_)
+            fail Unread { resp: if is_json { text(422, "Failed to deserialize the JSON body into the target type: ${e.format_in(data.view_of())}") }
+                else { text(400, "Failed to parse the request body as JSON: ${e.format_in(data.view_of())}") } }
+        }
+    }
+}
+
+@derive(std.Json)
+struct Health {
+    build: Option<str>
+    hosts: u64
+    ok: bool
+    pid: u32
+    secret_store: str
+    secret_store_detail: str
+    started_ms: u64
+    state_dir: str
+    state_dir_free_mb: Option<u64>
+    state_dir_total_mb: Option<u64>
+    version: str
+}
+
+fn health(d: lb.daemon.Daemon) -> Resp needs { std.sys.Clock, std.sys.Process } {
+    let disk = d.state_disk()
+    let (secret_store, secret_store_detail) = d.secret_store_status()
+    json(200, Health {
+        build: lb.version.build()
+        hosts: d.cfg.hosts.len()
+        ok: true
+        pid: std.sys.Process.pid()
+        secret_store
+        secret_store_detail
+        started_ms: d.started_ms
+        state_dir: d.state_dir.clone()
+        state_dir_free_mb: if disk is .Some(x) { .Some(x.0) } else { .None }
+        state_dir_total_mb: if disk is .Some(x) { .Some(x.1) } else { .None }
+        version: lb.version.SEMVER.clone()
+    })
+}
+
+fn submit(d: lb.daemon.Daemon, req: Req, fd: std.os.Fd, mut rx: std.bytes.Bytes, mut body: Body) -> Resp needs { Serve } fails { lb.daemon.ApiErr } {
+    let spec = read_json<lb.api.JobSpec>(req, fd, mut rx, mut body) catch { Unread { resp } => return resp }
+    json(201, d.submit(spec)?)
+}
+
+fn submit_batch(d: lb.daemon.Daemon, req: Req, fd: std.os.Fd, mut rx: std.bytes.Bytes, mut body: Body) -> Resp needs { Serve } fails { lb.daemon.ApiErr } {
+    let specs = read_json<Vec<lb.api.JobSpec>>(req, fd, mut rx, mut body) catch { Unread { resp } => return resp }
+    json(201, d.submit_many(specs)?)
+}
+
+/// All jobs, or only the `last` this many.
+fn list_jobs(d: lb.daemon.Daemon, req: Req) -> Resp {
+    let last = req.number("last") catch { Unread { resp } => return resp }
+    json(200, if last is .Some(n) { d.last_jobs(n) } else { d.jobs() })
+}
+
+/// Long-poll state: wakes on any job change until `wait_ms` has passed.
+struct News {
+    until: u64
+    wait: bool
+}
+
+fn News.new(wait_ms: u64) -> News needs { std.sys.Clock } {
+    News { until: std.sys.Clock.now() + std.num.min(wait_ms, lb.api.MAX_WAIT_MS) * 1_000_000, wait: wait_ms > 0 }
+}
+
+/// Wait for the next change. False when the caller should answer now.
+fn News.more(n: News, bell: lb.daemon.Bell) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    n.wait && now < n.until && bell.wait(n.until - now)
+}
+
+/// The job, once it has finished or `wait_ms` has passed.
+fn get_job(d: lb.daemon.Daemon, id: str, req: Req) -> Resp needs { Serve } fails { lb.daemon.ApiErr } {
+    let wait_ms = req.number("wait_ms") catch { Unread { resp } => return resp } ?? 0
+    let news = News.new(wait_ms)
+    let _ = d.job(id)?
+    let bell = d.listen(id)
+    defer d.unlisten(move bell)
+    loop {
+        bell.clear()
+        let j = d.job(id)?
+        if j.state.is_done() || !news.more(bell) { return json(200, j) }
+    }
+}
+
+/// The log from `offset` on. With nothing new to send, waits up to `wait_ms` for output, the end of
+/// the job, or a state other than `state`.
+fn get_log(d: lb.daemon.Daemon, id: str, req: Req) -> Resp needs { Serve } fails { lb.daemon.ApiErr } {
+    let offset = req.number("offset") catch { Unread { resp } => return resp } ?? 0
+    let wait_ms = req.number("wait_ms") catch { Unread { resp } => return resp } ?? 0
+    let state = req.param("state")
+    let news = News.new(wait_ms)
+    let _ = d.job(id)?
+    let bell = d.listen(id)
+    defer d.unlisten(move bell)
+    loop {
+        bell.clear()
+        if d.log_ready(id, offset, state)? || !news.more(bell) { break }
+    }
+    let read = d.read_log(id, offset)?.0
+    let r = Resp { status: 200, body: read.data.view_of().to_vec() }.with("content-type", "application/octet-stream")
+        .with(lb.api.HDR_NEXT_OFFSET, "${read.next}")
+        .with(lb.api.HDR_DONE, "${read.done}")
+        .with(lb.api.HDR_STATE, read.state.name())
+    if read.host is .Some(h) && printable(h) != "?" { r = r.with(lb.api.HDR_HOST, h) }
+    r
+}
+
+fn watch(d: lb.daemon.Daemon, req: Req, fd: std.os.Fd, mut rx: std.bytes.Bytes, mut body: Body) -> Resp needs { Serve } fails { lb.daemon.ApiErr } {
+    let ask = read_json<lb.api.WatchRequest>(req, fd, mut rx, mut body) catch { Unread { resp } => return resp }
+    let news = News.new(ask.wait_ms)
+    let bell = d.listen("any")
+    defer d.unlisten(move bell)
+    let updates: Vec<lb.api.WatchUpdate> = []
+    let sum: u64 = 0
+    loop {
+        bell.clear()
+        for i in d.changed(ask.jobs)? {
+            let id = ask.jobs[i].id.clone()
+            let (read, job) = d.read_log(id, ask.jobs[i].offset)?
+            sum += read.data.len()
+            updates.push(lb.api.WatchUpdate {
+                id
+                data: std.enc.base64_str(read.data, .Standard)
+                next_offset: read.next
+                done: read.done
+                job
+            })
+            // The caller asks again for the rest.
+            if sum > WATCH_BYTES { break }
+        }
+        if !updates.is_empty() || !news.more(bell) { return json(200, lb.api.WatchResponse { updates }) }
+    }
+}
+
+/// The job's `--out` files: a tar archive, streamed.
+fn get_out(d: lb.daemon.Daemon, id: str) -> Resp needs { Serve } fails { lb.daemon.ApiErr } {
+    let path = d.out_file(id)?
+    if (try std.sys.Fs.stat(path)) is .Err(e) {
+        fail lb.daemon.ApiErr { status: 500, code: "io", msg: "cannot read --out files: ${lb.transport.io_text(e)}" }
+    }
+    Resp { status: 200, file: .Some(path) }.with("content-type", "application/x-tar")
+}
+
+/// 200 if the daemon has the snapshot (and keeps it a while longer), 404 if not. On 404, includes
+/// `x-lb-base` when the daemon has a previous snapshot for `scope` so the client can upload a tiny
+/// incremental delta pack.
+fn get_snapshot(d: lb.daemon.Daemon, id: str, req: Req) -> Resp needs { Serve } fails { lb.daemon.ApiErr } {
+    let from = req.param("scope")
+    if d.has_snapshot(id, from)? { return Resp { status: 200 } }
+    let r = refusal(lb.daemon.ApiErr { status: 404, code: "not_found", msg: "snapshot $id not found" })
+    if from is .Some(s) && d.last_snapshot_for(s) is .Some(base) { return r.with(lb.api.HDR_BASE, base) }
+    r
+}
+
+/// Store a snapshot's git pack (full or delta against `base`), streamed to disk and indexed into the
+/// daemon's shared bare git store.
+fn put_snapshot(d: lb.daemon.Daemon, id: str, req: Req, fd: std.os.Fd, mut rx: std.bytes.Bytes, mut body: Body) -> Resp needs { Serve } fails { lb.daemon.ApiErr } {
+    let path = d.snapshot_path(id)?
+    let tmp = "${path.strip_suffix(".pack") ?? path}.tmp${lb.api.now_ms()}"
+    let res = try {
+        receive_pack(tmp, fd, mut rx, mut body)?
+        d.store_snapshot(id, tmp, req.param("base"), req.param("scope"))?
+    }
+    if res is .Err(e) {
+        let _ = try std.sys.Fs.remove(tmp)
+        fail e
+    }
+    Resp { status: 201 }
+}
+
+fn receive_pack(tmp: str, fd: std.os.Fd, mut rx: std.bytes.Bytes, mut body: Body) needs { std.sys.Fs, std.sys.Net } fails { lb.daemon.ApiErr } {
+    let f = std.sys.Fs.open(tmp, .Truncate) catch { e => fail cannot_store(e) }
+    defer std.sys.Fs.close_quiet(move f)
+    let n: u64 = 0
+    let start: Vec<u8> = []
+    let piece = std.bytes.Bytes.new()
+    loop {
+        piece.clear()
+        let more = body.read(fd, mut rx, mut piece) catch {
+            e => fail lb.daemon.ApiErr { status: 400, code: "bad_request", msg: "upload failed: ${lb.transport.io_text(e)}" }
+        }
+        if !more { break }
+        n += piece.len()
+        if n > lb.snapshot.MAX_SNAPSHOT {
+            fail lb.daemon.ApiErr { status: 413, code: "too_large", msg: "snapshots are limited to ${lb.snapshot.MAX_SNAPSHOT >> 20} MB" }
+        }
+        for b in piece.view_of() {
+            if start.len() == 4 { break }
+            start.push(b)
+        }
+        std.sys.Fs.write_all(f, piece.view_of()) catch { e => fail cannot_store(e) }
+    }
+    if !start.eq(b"PACK") { fail lb.daemon.ApiErr { status: 400, code: "bad_request", msg: "the body is not a git pack" } }
+}
+
+fn cannot_store(e: std.sys.IoError) -> lb.daemon.ApiErr {
+    lb.daemon.ApiErr { status: 500, code: "io", msg: "cannot store snapshot: ${lb.transport.io_text(e)}" }
+}
+
+// ---------- lb serve ----------
+
+/// How long a stopping daemon waits for running jobs to let go (their sessions are closed and the
+/// jobs left running for the next daemon). Jobs still in setup get all but the last 5 s of it to
+/// finish their setup. Keep it under `TimeoutStopSec` (30 s) in deploy/loadbearer.service.
+const SHUTDOWN_GRACE: u64 = 25_000_000_000
+
+/// `lb serve`: run until SIGINT/SIGTERM, then save the state. A restart (SIGTERM, unless systemd is
+/// stopping the unit) leaves the running jobs running for the next daemon; a real stop (`systemctl
+/// stop`, Ctrl-C) kills them and queues them again. A second signal exits at once.
+pub fn serve(cfg: lb.config.Config) needs { Serve, std.sys.Env, std.sys.Signals, std.tasks.Tasks, lb.secretstore.Sys, Sock } fails { lb.Fail } {
+    if cfg.hosts.is_empty() { fail lb.Fail.new("the config has no [[host]] entries") }
+    let addr = cfg.listen_addr()?
+    // Threads take over which signals are held back, so this comes before the first one.
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail lb.Fail.new(lb.transport.io_text(e)) }
+    defer std.sys.Signals.close(move signals) ?? ()
+    let d = lb.daemon.Daemon.new(cfg, lb.secretstore.SecretStore.from_systemd())?
+    defer lb.daemon.Daemon.release(move d)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1024 }) catch {
+        e => fail lb.Fail.new(lb.transport.io_text(e)).context("cannot listen on ${cfg.listen} (is another `lb serve` running?)")
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) ?? addr.port()
+    limit_idle(listener)
+    d.start()
+    scope {
+        let loops = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        loops.push_linear(fork { d.run_pool() })
+        loops.push_linear(fork { lb.daemon.probe_loop(d) })
+        loops.push_linear(fork { lb.daemon.dispatch_loop(d) })
+        loops.push_linear(fork { lb.daemon.save_loop(d) })
+        loops.push_linear(fork { accept_loop(d, listener) })
+        info("loadbearer listening on http://${std.sys.SocketAddr.from_ip(addr.ip(), port)}")
+        run_until_stopped(d, signals)
+        d.kill_transports()
+        // The threads that still wait for clients and hosts end with the process.
+        std.sys.Process.exit(0)
+        for t in move loops { std.tasks.Task.join_ok(move t) }
+    }
+}
+
+fn info(msg: str) needs { std.Log } { std.Log.log(.Info, "server", msg) }
+
+fn run_until_stopped(d: lb.daemon.Daemon, signals: std.sys.SignalWatcher) needs { Serve, std.sys.Env, std.sys.Signals, std.tasks.Tasks } {
+    let (how, why) = stop_order(signals)
+    match how {
+        .Stop => info("stopping: $why; running jobs are stopped and queued again")
+        .Restart => info("shutting down: $why; running jobs keep running")
+    }
+    let done = std.sync.Atomic.new<bool>(false)
+    scope {
+        let t = fork {
+            d.shutdown(how, SHUTDOWN_GRACE)
+            done.store(true, .Release)
+        }
+        while !done.load(.Acquire) {
+            if next_signal(signals, .Some(50_000_000)) is .Some(_) {
+                d.flush()
+                // Not after the shutdown: at once.
+                d.kill_transports()
+                std.sys.Process.exit(0)
+            }
+        }
+        std.tasks.Task.join_ok(move t)
+    }
+}
+
+/// Wait for the signal to stop, and say how to and why.
+fn stop_order(w: std.sys.SignalWatcher) -> (lb.daemon.Shutdown, str)
+    needs { std.sys.Signals, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if next_signal(w, .None) is .Some(.Int) { return (.Stop, "Ctrl-C") }
+    lb.stopkind.on_sigterm()
+}
+
+fn next_signal(w: std.sys.SignalWatcher, limit: Option<u64>) -> Option<std.sys.Signal> needs { std.sys.Signals } {
+    loop {
+        if (try std.sys.Signals.wait(w, limit)) is .Ok(.Some(s)) { return .Some(s) }
+        if limit is .Some(_) { return .None }
+    }
+}
+
+/// Connections take over the listener's time limits on Linux.
+fn limit_idle(listener: std.os.Fd) needs { Sock } {
+    // `struct timeval`.
+    let tv = std.bytes.Bytes.new()
+    tv.push_u64_le(IDLE_SECS)
+    tv.push_u64_le(0)
+    // SOL_SOCKET with SO_RCVTIMEO and SO_SNDTIMEO.
+    for name in [20i32, 21i32] { let _ = try Sock.setsockopt(listener.borrow().raw_fd(), 1, name, tv.view_of(), 16) }
+}
+
+fn accept_loop(d: lb.daemon.Daemon, listener: std.os.Fd) needs { Serve } {
+    while !d.is_stopped() {
+        match try std.sys.Net.accept(listener) {
+            .Ok(fd) => d.spawn(.Conn { fd: std.os.into_raw(move fd) })
+            .Err(e) => {
+                // The listener's time limit is no error, nor is EINTR or a client that left again
+                // (ECONNABORTED). Anything else is most likely too many open files: wait for some to close.
+                if e.kind is .Other { code } && code != 4 && code != 103 { std.time.sleep(std.time.seconds(1)) }
+            }
+        }
+    }
+}

@@ -1,0 +1,489 @@
+/// The tests of daemon.rs. They look at the daemon's state directly; nothing runs.
+namespace lb.daemon
+
+const HOUR: u64 = 3_600_000
+
+fn made(text: str) -> Daemon needs { State, std.sys.Env, std.sys.Process } fails { lb.Fail } {
+    Daemon.new(lb.config.parse(text)?, .Err(lb.secretstore.NoStore.outside_systemd()))?
+}
+
+fn one_host(dir: str) -> str { "state_dir = \"$dir\"\n[[host]]\nname = \"h\"\nslots = 1\n" }
+
+fn job_of(command: str, priority: Option<lb.api.Priority>) -> lb.api.JobSpec {
+    lb.api.JobSpec { command: command.clone(), priority }
+}
+
+fn nap() needs { std.sys.Clock } { std.time.sleep(std.time.millis(2)) }
+
+fn read_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) }
+
+/// The commands of the queued jobs, in the order they are tried.
+fn queued(d: Daemon) -> str {
+    d.inner.with({ mut i =>
+        let out = ""
+        for k in i.queue.to_vec_cloned() { if i.jobs.get_cloned(k.id) is .Some(j) { out.push(j.spec.command) } }
+        out
+    })
+}
+
+fn ids(d: Daemon) -> Vec<str> {
+    let out: Vec<str> = []
+    for j in d.jobs() { out.push(j.id.clone()) }
+    out
+}
+
+test "output_in_log counts from the log unless it cannot" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("lb-daemon")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let log = "${t.path()}/j.log"
+        // 10 bytes of setup and notes, then 25 of output; 20 were saved.
+        std.sys.write_text(log, "x".repeat(35))?
+        let rt = AttemptRt { offset: 20, since: 0 }
+        assert output_in_log(AttemptRt { log_other: .Some(10), ..rt }, log) == 25
+        // No count (old attempts.json, or the command ended): the offset.
+        assert output_in_log(rt, log) == 20
+        // A count that doesn't fit the log: never less than was saved.
+        assert output_in_log(AttemptRt { log_other: .Some(30), ..rt }, log) == 20
+        assert output_in_log(AttemptRt { log_other: .Some(50), ..rt }, log) == 20
+        assert output_in_log(AttemptRt { log_other: .Some(10), ..rt }, "${t.path()}/gone.log") == 20
+        // The log is full and output went to its tail file.
+        std.sys.write_text(lb.joblog.tail_path(log), "")?
+        assert output_in_log(AttemptRt { log_other: .Some(10), ..rt }, log) == 20
+    }
+}
+
+test "the queue follows priority, then age, and survives a restart" {
+    provide { std.sys.Host, lb.log.Out(9, false) } {
+        let t = std.r#test.TempDir.with_prefix("lb-daemon")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = made(one_host(t.path()))?
+        defer Daemon.release(move d)
+        // Distinct submit times, except within a batch.
+        let batches: Vec<Vec<lb.api.JobSpec>> = [
+            [job_of("a", .Some(.Low))]
+            [job_of("b", .None)]
+            [job_of("c", .Some(.High))]
+            [job_of("d", .Some(.Normal)), job_of("e", .Some(.High)), job_of("f", .Some(.Low)), job_of("g", .Some(.High))]
+        ]
+        for batch in batches {
+            let _ = d.submit_many(batch)?
+            nap()
+        }
+        assert queued(d) == "cegbdaf"
+        // A requeued job goes back to its place (here between its batch neighbours), not to the very
+        // front.
+        d.inner.with({ mut i =>
+            let e = i.queue.to_vec_cloned()[1].id.clone()
+            i.dequeue(e)
+            i.enqueue(e)
+        })
+        assert queued(d) == "cegbdaf"
+        d.flush()
+        let again = made(one_host(t.path()))?
+        defer Daemon.release(move again)
+        assert queued(again) == "cegbdaf"
+    }
+}
+
+fn keeps_an_hour(dir: str) -> str { "state_dir = \"$dir\"\nhistory_hours = 1\n[[host]]\nname = \"h\"\nslots = 1\n" }
+
+/// Add a job that finished `ago_ms` ago, with a log and `--out` file.
+fn finished_job(d: Daemon, ago_ms: u64) -> str needs { State, std.sys.Random } fails { ApiErr, std.sys.IoError } {
+    let id = d.submit(job_of("true", .None))?.id.clone()
+    // Distinct submit times, so the order after a restart is known.
+    nap()
+    let end = lb.api.now_ms() - ago_ms
+    d.inner.with({ mut i =>
+        i.dequeue(id)
+        finish_at(mut i, id, end)
+    })
+    std.sys.write_text(d.log_path(id), "output\n")?
+    std.sys.write_text(d.out_path(id), "tar")?
+    id
+}
+
+fn finish_at(mut i: Inner, id: str, end: u64) {
+    if i.jobs.get_cloned(id) is .Some(j) {
+        let k = j
+        k.state = .Succeeded
+        k.finished_at = .Some(end)
+        i.jobs.insert(id.clone(), k)
+    }
+    i.dirty = true
+}
+
+fn history_lines(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for l in read_text("$dir/$HISTORY")?.lines() { if l != "" { n += 1 } }
+    n
+}
+
+/// Finished jobs stay for `history_hours`, then go with their log and `--out` file. jobs.json holds
+/// only unfinished jobs; finished ones are appended to history.jsonl once, and both come back after a
+/// restart.
+test "history is kept by age" {
+    provide { std.sys.Host, lb.log.Out(9, false) } {
+        let t = std.r#test.TempDir.with_prefix("lb-daemon")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let d = made(keeps_an_hour(dir))?
+        defer Daemon.release(move d)
+        let old = finished_job(d, HOUR + 60_000)?
+        let recent = finished_job(d, HOUR - 60_000)?
+        let waiting = d.submit(job_of("true", .None))?.id.clone()
+        nap()
+        d.flush()
+        assert ids(d) == [recent.clone(), waiting.clone()]
+        assert !exists(d.log_path(old)) && !exists(d.out_path(old))
+        assert exists(d.log_path(recent)) && exists(d.out_path(recent))
+        let saved = std.json.decode<Vec<lb.api.Job>>(read_text("$dir/jobs.json")?)?
+        assert saved.len() == 1 && saved[0].id == waiting
+        assert history_lines(dir)? == 1
+        // A job that finishes later is appended, not the file written again.
+        let newer = finished_job(d, 0)?
+        d.flush()
+        assert history_lines(dir)? == 2
+        let again = made(keeps_an_hour(dir))?
+        defer Daemon.release(move again)
+        assert ids(again) == [recent.clone(), waiting.clone(), newer.clone()]
+        assert queued(again) == "true"
+        // `?last=N` gives the newest ones.
+        assert again.last_jobs(1)[0].id == newer
+        assert again.last_jobs(10).len() == 3
+        // The next daemon forgets `recent` once it is past the hour too.
+        let end = lb.api.now_ms() - 2 * HOUR
+        again.inner.with({ mut i => finish_at(mut i, recent, end) })
+        again.flush()
+        assert !ids(again).contains(recent)
+        assert !exists(again.log_path(recent)) && !exists(again.out_path(recent))
+        assert history_lines(dir)? == 1
+    }
+}
+
+fn unreadable_copies(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in list(dir) { if e.name.contains(".unreadable-") { out.push("$dir/${e.name}") } }
+    out
+}
+
+/// A last line a crash cut short is dropped quietly and tidied away by the next save; a bad line
+/// elsewhere keeps a copy of the file.
+test "history survives a cut line" {
+    provide { std.sys.Host, lb.log.Out(9, false) } {
+        let t = std.r#test.TempDir.with_prefix("lb-daemon")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let d = made(keeps_an_hour(dir))?
+        defer Daemon.release(move d)
+        let a = finished_job(d, 0)?
+        d.flush()
+        let path = "$dir/$HISTORY"
+        let line = read_text(path)?
+        std.sys.write_text(path, "$line${line[..20]}")?
+        let again = made(keeps_an_hour(dir))?
+        defer Daemon.release(move again)
+        assert again.jobs().len() == 1
+        again.flush()
+        assert read_text(path)? == line
+        assert unreadable_copies(dir).is_empty()
+        // The same job twice (saved again after a failed append): one job.
+        std.sys.write_text(path, "{oops\n$line$line")?
+        let third = made(keeps_an_hour(dir))?
+        defer Daemon.release(move third)
+        assert ids(third) == [a.clone()]
+        assert unreadable_copies(dir).len() == 1
+    }
+}
+
+/// Past the byte budget, the oldest finished jobs go first.
+test "history is capped by bytes" {
+    provide { std.sys.Host, lb.log.Out(9, false) } {
+        let t = std.r#test.TempDir.with_prefix("lb-daemon")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = made(keeps_an_hour(t.path()))?
+        defer Daemon.release(move d)
+        let a = finished_job(d, 0)?
+        let b = finished_job(d, 0)?
+        let c = finished_job(d, 0)?
+        d.flush()
+        // Each job has 7 log bytes and 3 --out bytes: room for two.
+        d.sweep_history_bytes(25)
+        d.persist()
+        assert ids(d) == [b, c]
+        assert !exists(d.log_path(a)) && !exists(d.out_path(a))
+    }
+}
+
+/// Past `KEEP_FINISHED`, the oldest go whatever their age.
+test "history is capped by count" {
+    provide { std.sys.Host, lb.log.Out(9, false) } {
+        let t = std.r#test.TempDir.with_prefix("lb-daemon")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = made(keeps_an_hour(t.path()))?
+        defer Daemon.release(move d)
+        let now = lb.api.now_ms()
+        let gone: Vec<str> = d.inner.with({ mut i =>
+            for n in 0..KEEP_FINISHED + 2 {
+                let id = "j${1_000_000 + n}"
+                i.order.push(id.clone())
+                i.jobs.insert(id.clone(), lb.api.Job {
+                    id
+                    spec: job_of("true", .None)
+                    state: .Succeeded
+                    host: .Some("h")
+                    attempts: 1
+                    exit_code: .Some(0)
+                    submitted_at: now + n
+                    started_at: .Some(now)
+                    finished_at: .Some(now)
+                })
+            }
+            i.expired(now, HOUR)
+        })
+        assert gone == ["j1000000", "j1000001"]
+    }
+}
+
+fn job_in(d: Daemon, id: str) -> lb.api.Job fails { ApiErr } { d.job(id)? }
+
+/// A daemon must start on the jobs.json an older version saved: this file is in the 0.1.0 format.
+/// Keep it as it is when adding fields.
+test "loads jobs.json from 0.1" {
+    provide { std.sys.Host, lb.log.Out(9, false) } {
+        let t = std.r#test.TempDir.with_prefix("lb-daemon")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        // Its jobs finished long ago: keep them anyway.
+        let cfg = "state_dir = \"$dir\"\nhistory_hours = 1000000\n[[host]]\nname = \"pc\"\nslots = 1\n"
+        std.sys.write_text("$dir/jobs.json", read_text("tests/fixtures/jobs-0.1.0.json")?)?
+        let d = made(cfg)?
+        defer Daemon.release(move d)
+        assert d.jobs().len() == 8
+        let ci = job_in(d, "1a2b3c4d")?
+        assert ci.state == .Succeeded && ci.spec.cpus == .Some(6) && ci.spec.out == ["target/*.xml"]
+        assert ci.spec.cache_key == .Some("deps-v2") && ci.out_bytes == .Some(2048)
+        let bench = job_in(d, "2b3c4d5e")?
+        assert bench.state == .Failed && bench.exit_code == .Some(2)
+        assert bench.gpu_ids == [0] && bench.spec.priority == .Some(.Low)
+        assert job_in(d, "3c4d5e6f")?.state == .TimedOut
+        assert job_in(d, "4d5e6f70")?.error_kind == .Some("no_eligible_host")
+        assert job_in(d, "5e6f7081")?.state == .Cancelled
+        // Was running: still running, until `recover` picks it up on its host or runs it again.
+        assert job_in(d, "6f708192")?.state == .Running
+        let (cut, waiting) = d.inner.with({ mut i => (i.interrupted.clone(), i.queue.to_vec_cloned()) })
+        assert cut == ["6f708192"]
+        assert waiting.len() == 1 && waiting[0].id == "708192a3"
+        assert job_in(d, "8192a3b4")?.error_kind == .Some("secrets_lost")
+        assert unreadable_copies(dir).is_empty()
+        // What it saves, the next daemon reads back.
+        d.flush()
+        let again = made(cfg)?
+        defer Daemon.release(move again)
+        assert again.jobs().len() == 8
+        // Its finished jobs moved to history.jsonl.
+        assert std.json.decode<Vec<lb.api.Job>>(read_text("$dir/jobs.json")?)?.len() == 2
+    }
+}
+
+test "reruns after a restart don't use retries" {
+    let job = lb.api.Job {
+        id: "1a2b3c4d"
+        spec: lb.api.JobSpec { command: "true", retries: .Some(0) }
+        state: .Running
+        host: .Some("h")
+        attempts: 1
+        submitted_at: 0
+        started_at: .Some(0)
+    }
+    // The first attempt vanished: with no retries, it may not run again...
+    assert !may_retry(job, 2)
+    assert restart_blocker(job, false, "lost", 2) is .Some(_)
+    // ...unless that rerun is a free one.
+    job.restart_reruns = .Some(1)
+    assert may_retry(job, 2)
+    assert restart_blocker(job, false, "lost", 2) is .None
+    // Its next attempt, lost to a dropped connection, counts as usual.
+    job.attempts = 2
+    assert !may_retry(job, 2)
+    // With all its free reruns used, it ends.
+    job.restart_reruns = .Some(lb.api.FREE_RESTART_RERUNS)
+    job.attempts = lb.api.FREE_RESTART_RERUNS + 1
+    let (kind, why) = restart_blocker(job, false, "lost", 2) ?? ("", "")
+    assert kind == "daemon_restart"
+    assert why.contains("already ran again 3 times")
+    // Saved without the field while there are none, and read back with it.
+    job.restart_reruns = .None
+    assert !std.json.encode(job).contains("restart_reruns")
+    job.restart_reruns = .Some(2)
+    assert std.json.decode<lb.api.Job>(std.json.encode(job))?.restart_reruns == .Some(2)
+}
+
+/// Jobs it can't read (from a newer version, say) don't stop the daemon starting, and the file is kept
+/// so they aren't lost for good.
+test "an unreadable jobs.json is kept aside" {
+    provide { std.sys.Host, lb.log.Out(9, false) } {
+        let good = r#"{"id":"aaaa0001","spec":{"command":"true"},"state":"succeeded","host":"pc","attempts":1,"exit_code":0,"error":null,"submitted_at":1,"started_at":2,"finished_at":3}"#
+        let newer = r#"{"id":"aaaa0002","spec":{"command":"true","from_the_future":1},"state":"paused","host":null,"attempts":0,"exit_code":null,"error":null,"submitted_at":1,"started_at":null,"finished_at":null}"#
+        for (text, n) in [("[$good,$newer]", 1u64), ("{not json", 0u64)] {
+            let t = std.r#test.TempDir.with_prefix("lb-daemon")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            std.sys.write_text("${t.path()}/jobs.json", text)?
+            let d = made(one_host(t.path()))?
+            defer Daemon.release(move d)
+            assert d.jobs().len() == n
+            let kept = unreadable_copies(t.path())
+            assert kept.len() == 1
+            assert kept[0].contains("/jobs.json.unreadable-")
+            assert read_text(kept[0])? == text
+        }
+    }
+}
+
+fn valid(s: lb.api.JobSpec) -> bool { (try validate_spec(s)).is_ok() }
+
+fn secrets(name: str, value: str) -> Option<lb.api.Secrets> {
+    let vars: Map<str, str> = Map.new()
+    vars.insert(name.clone(), value.clone())
+    .Some(lb.api.Secrets { vars })
+}
+
+test "spec validation" {
+    let ok = job_of("true", .None)
+    assert valid(ok)
+    assert !valid(job_of("  ", .None))
+    let env: Map<str, str> = Map.new()
+    env.insert("1X", "v")
+    assert !valid(lb.api.JobSpec { env, ..ok.clone() })
+    for (key, good) in [("deps-v2", true), ("../x", false), (".busy", false), ("", false)] {
+        assert valid(lb.api.JobSpec { cache_key: .Some(key.clone()), ..ok.clone() }) == good
+    }
+    assert !valid(lb.api.JobSpec { shard: .Some(3), shards: .Some(3), ..ok.clone() })
+    assert !valid(lb.api.JobSpec { require: ["a b"], ..ok.clone() })
+    for dir in ["../x", "/etc", "a/../../b", "C:/x", ""] { assert !valid(lb.api.JobSpec { cwd: .Some(dir.clone()), ..ok.clone() }) }
+    assert valid(lb.api.JobSpec { cwd: .Some("sub/dir/"), ..ok.clone() })
+    assert !valid(lb.api.JobSpec { snapshot: .Some("a".repeat(40)), repo: .Some("https://x/y.git"), ..ok.clone() })
+    assert valid(lb.api.JobSpec { secrets: secrets("TOKEN", "hunter2"), ..ok.clone() })
+    let taken: Map<str, str> = Map.new()
+    taken.insert("TOKEN", "v")
+    for bad in [
+        lb.api.JobSpec { secrets: secrets("1X", "hunter2"), ..ok.clone() }
+        lb.api.JobSpec { secrets: secrets("", "hunter2"), ..ok.clone() }
+        lb.api.JobSpec { secrets: secrets("TOKEN", "hunter2"), env: taken.clone(), ..ok.clone() }
+        lb.api.JobSpec { secrets: secrets("TOKEN", lb.api.SECRET_MASK), ..ok.clone() }
+    ] {
+        let why = ""
+        try { validate_spec(bad)? } catch { e => why = e.msg.clone() }
+        assert why != "" && !why.contains("hunter2")
+    }
+}
+
+/// Say a snapshot was last used `ago` seconds ago.
+fn used(d: Daemon, id: str, ago: u64) needs { std.sys.Fs, std.sys.Clock } fails { ApiErr, std.sys.IoError } {
+    let at = std.sys.FileTime.At(std.time.Timestamp { ns: std.time.wall_ns() - (ago * SEC).to_i64() })
+    for p in [d.snapshot_path(id)?, d.ref_path(id)] { std.sys.Fs.set_times(p, at, at)? }
+}
+
+fn in_store(d: Daemon, id: str) -> bool needs { std.sys.Process } { git_quiet(["-C", d.store_dir(), "cat-file", "-e", "$id^{commit}"]) }
+
+/// Whether its pack and its ref are there: both, or neither.
+fn kept(d: Daemon, id: str) -> bool needs { std.sys.Fs } fails { ApiErr } {
+    let pack = exists(d.snapshot_path(id)?)
+    assert pack == exists(d.ref_path(id))
+    pack
+}
+
+test "snapshots over the cap go least recently used first" {
+    provide { std.sys.Host, lb.log.Out(9, false) } {
+        let t = std.r#test.TempDir.with_prefix("lb-daemon")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let d = made(one_host(dir))?
+        defer Daemon.release(move d)
+        let src = "$dir/src"
+        std.sys.Fs.create_dir(src)?
+        lb.snapshot.test_repo(src)?
+        // Four snapshots, each with 64 KiB of its own that doesn't compress.
+        let ids: Vec<str> = []
+        for _ in 0..4 {
+            std.sys.Fs.write("$src/noise.bin", std.sys.Random.bytes(65536))?
+            let snap = lb.snapshot.take(src)?
+            let tmp = "$dir/upload.pack"
+            std.sys.Fs.write(tmp, snap.pack)?
+            d.store_snapshot(snap.commit, tmp, .None, .None)?
+            ids.push(snap.commit.clone())
+        }
+        // Last used 3 h, 2 h and 1 h ago, and just now; a queued job needs the second.
+        used(d, ids[0], 3 * 3600)?
+        used(d, ids[1], 2 * 3600)?
+        used(d, ids[2], 3600)?
+        let _ = d.submit(lb.api.JobSpec { snapshot: .Some(ids[1].clone()), ..job_of("true", .None) })?
+        // An older daemon's `git gc` packed the refs, where nothing reads them.
+        let packed = "${d.store_dir()}/packed-refs"
+        std.sys.write_text(packed, "${ids[0]} refs/lb/${"f".repeat(40)}\n")?
+        let day = 24 * 3600 * SEC
+        d.sweep_snapshots(day, std.u64.MAX)
+        assert !exists(packed)
+        for id in ids { assert kept(d, id)? && in_store(d, id) }
+        // Over the cap: the least recently used one goes, which is enough.
+        let total = dir_bytes("$dir/snapshots")
+        d.sweep_snapshots(day, total - 1)
+        assert !kept(d, ids[0])? && !in_store(d, ids[0])
+        for id in ids[1..] { assert kept(d, id)? && in_store(d, id) }
+        assert dir_bytes("$dir/snapshots") < total / 5 * 4
+        // One that expires is freed from store.git at the next repack, not right after the last one...
+        d.sweep_snapshots(1800 * SEC, std.u64.MAX)
+        assert !kept(d, ids[2])? && in_store(d, ids[2])
+        // ...or once the store is over the cap. In use (queued, or used in the last 10 minutes), the rest
+        // stay even then.
+        d.sweep_snapshots(day, 0)
+        assert !in_store(d, ids[2])
+        for i in [1u64, 3u64] { assert kept(d, ids[i])? && in_store(d, ids[i]) }
+    }
+}
+
+fn enabled(d: Daemon) -> Vec<bool> needs { std.sys.Clock } {
+    let out: Vec<bool> = []
+    for h in d.hosts() { out.push(h.enabled) }
+    out
+}
+
+test "drained hosts are remembered and bad entries ignored" {
+    provide { std.sys.Host, lb.log.Out(9, false) } {
+        let t = std.r#test.TempDir.with_prefix("lb-daemon")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let cfg = "state_dir = \"$dir\"\n[[host]]\nname = \"a\"\nslots = 1\n[[host]]\nname = \"b\"\nslots = 1\n[[host]]\nname = \"c\"\nslots = 1\nenabled = false\n"
+        let file = "$dir/drained.json"
+        // No file, or one that isn't a list of names: only the config counts.
+        let first = made(cfg)?
+        defer Daemon.release(move first)
+        assert enabled(first) == [true, true, false]
+        std.sys.write_text(file, "{not json")?
+        let second = made(cfg)?
+        defer Daemon.release(move second)
+        assert enabled(second) == [true, true, false]
+        // A host that left the config is ignored.
+        std.sys.write_text(file, r#"["gone", "b"]"#)?
+        let d = made(cfg)?
+        defer Daemon.release(move d)
+        assert enabled(d) == [true, false, false]
+        // A drain is saved at once, without the unknown name.
+        let _ = d.set_enabled("a", false)?
+        assert read_text(file)? == r#"["a","b"]"#
+        assert !exists("$dir/drained.json.tmp")
+        let last = made(cfg)?
+        defer Daemon.release(move last)
+        assert enabled(last) == [false, false, false]
+    }
+}
+
+test "ssh pools cap sessions" {
+    let h = HostRt.new(lb.config.HostConfig { name: "h" }, 1024)
+    let slots: Vec<u64> = []
+    for _ in 0..20 { slots.push(h.acquire_mux()) }
+    assert slots.filter({ s => s == 0 }).len() == 8
+    assert slots.filter({ s => s == 2 }).len() == 4
+    h.release_mux(0)
+    assert h.acquire_mux() == 0
+}

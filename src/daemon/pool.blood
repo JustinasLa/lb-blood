@@ -1,0 +1,193 @@
+/// The daemon's threads. Everything that may block (a worker session, a probe, a connection) runs
+/// as [[Work]] on a [[Pool]] of them.
+namespace lb.daemon
+
+/// Longest a loop sleeps before it looks whether the daemon has stopped.
+const LOOK_EVERY: u64 = SEC / 2
+
+/// One job on its way to a worker.
+struct Assignment {
+    job_id: str
+    line: str = ""
+    /// The line for a shell that needs all its input at once: the snapshot's data follows it.
+    push_line: str = ""
+    snapshot: Option<str> = .None
+    timeout_secs: Option<u64> = .None
+    timeout_at: Option<u64> = .None
+    /// Bytes of the command's output the daemon has so far.
+    offset: u64 = 0
+    /// Set when this follows an attempt that already runs on the host.
+    follow: Option<Follow> = .None
+    /// The lines above are filled in.
+    ready: bool = false
+}
+
+/// How an attempt is being picked up again (see `recover.blood`).
+struct Follow {
+    /// The daemon restarted; otherwise the connection dropped.
+    restart: bool
+    /// How the attempt was lost, or how the last try to follow it ended (not after a restart).
+    last: Option<Outcome> = .None
+    give_up_at: Option<u64> = .None
+    pause: u64
+    waiting: bool = false
+}
+
+/// How an attempt ended.
+struct Outcome {
+    exit: Option<i32> = .None
+    stop: Option<Stop> = .None
+    transport_code: Option<i32> = .None
+    stderr: str = ""
+    /// The worker confirmed it took the job.
+    started: bool = false
+    /// Size of the `--out` archive the attempt sent back.
+    out_bytes: Option<u64> = .None
+    /// The command started (the worker said `LB-RUN`): from then on the job can be picked up again
+    /// after a restart.
+    ran: bool = false
+    /// An attach found nothing of the job on the host.
+    gone: bool = false
+}
+
+/// An attempt that never reached the host.
+fn Outcome.failed(move stderr: str) -> Outcome { Outcome { stderr } }
+
+enum Work {
+    /// Answer one HTTP connection, whose socket this is.
+    Conn { fd: i32 }
+    Probe { hi: u64 }
+    /// A worker session on a host's ssh pool `mux`: for one job (`first`), or warm with none.
+    Worker { hi: u64, mux: u64, first: Option<Assignment> }
+    /// The idle worker that got this job was already dead.
+    Again { hi: u64, a: Assignment }
+    /// Pick a job of the last daemon up.
+    Recover { id: str }
+    /// The connection an attempt ran on dropped.
+    Reconnect { id: str, hi: u64, o: Outcome }
+    /// A try to follow an attempt again ended without its result.
+    Followed { id: str, hi: u64, f: Follow, o: Outcome }
+    /// Kill a job's processes on a host.
+    Cancel { hi: u64, id: str, keep_flag: bool }
+    Cleanup { left: Left }
+    SweepSnapshots
+    SweepBytes
+}
+
+/// A new thread is made only when none is idle, so there are as many as the most work that ever ran
+/// at once.
+struct Pool {
+    work: std.sync.Channel<Work>
+    grow: std.sync.Channel<bool>
+    /// Threads waiting for work, minus the work queued for them.
+    idle: std.sync.Mutex<i64>
+}
+
+fn Pool.new() -> Pool {
+    Pool { work: std.sync.Channel.unbounded(), grow: std.sync.Channel.unbounded(), idle: std.sync.Mutex.new(0) }
+}
+
+fn Pool.release(move p: Pool) {
+    let Pool { work, grow, idle } = move p
+    std.sync.Channel.release(move work)
+    std.sync.Channel.release(move grow)
+    let _ = std.sync.Mutex.into_inner(move idle)
+}
+
+/// Run `w` on another thread, at once.
+fn Daemon.spawn(d: Daemon, move w: Work) {
+    let short = d.pool.idle.with({ mut n => n -= 1; n < 0 })
+    let _ = d.pool.work.try_send(move w)
+    if short { let _ = d.pool.grow.try_send(true) }
+}
+
+/// Make threads as they are needed, until [[Daemon.close]]; returns when all their work is done.
+fn Daemon.run_pool(d: Daemon) needs { World, std.tasks.Tasks } {
+    scope {
+        let threads = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while (try d.pool.grow.recv()).ok() is .Some(_) { threads.push_linear(fork { work_loop(d) }) }
+        for t in move threads { std.tasks.Task.join_ok(move t) }
+    }
+}
+
+fn work_loop(d: Daemon) needs { World } {
+    while (try d.pool.work.recv()).ok() is .Some(w) {
+        work(d, move w)
+        d.pool.idle.with({ mut n => n += 1 })
+    }
+}
+
+fn work(d: Daemon, move w: Work) needs { World } {
+    match move w {
+        .Conn { fd } => lb.server.serve_conn(d, fd)
+        .Probe { hi } => probe_host(d, hi)
+        .Worker { hi, mux, first } => worker_main(d, hi, mux, first)
+        .Again { hi, a } => run_again(d, hi, a)
+        .Recover { id } => recover(d, id)
+        .Reconnect { id, hi, o } => reconnect(d, id, hi, o)
+        .Followed { id, hi, f, o } => followed(d, id, hi, f, o)
+        .Cancel { hi, id, keep_flag } => remote_cancel(d, hi, id, keep_flag)
+        .Cleanup { left } => clean_up(d, left)
+        .SweepSnapshots => d.sweep_snapshots(SNAPSHOT_TTL, d.cfg.snapshot_max_kb().saturating_mul(1024))
+        .SweepBytes => d.sweep_history_bytes(KEEP_FINISHED_BYTES)
+    }
+}
+
+/// The daemon has shut down: its loops end.
+fn Daemon.is_stopped(d: Daemon) -> bool { d.inner.with({ mut i => i.stopped }) }
+
+/// No more work is taken. What runs goes on to its end.
+fn Daemon.close(d: Daemon) {
+    std.sync.Channel.close(d.pool.work)
+    std.sync.Channel.close(d.pool.grow)
+}
+
+/// Pick up the jobs the last daemon left running, then probe, dispatch and save until the daemon
+/// has shut down.
+fn Daemon.start(d: Daemon) {
+    let (ids, lefts) = d.inner.with({ mut inner =>
+        for id in inner.interrupted { inner.recovery.insert(id.clone(), .Pending) }
+        (inner.interrupted.clone(), inner.cleanups.to_vec_cloned())
+    })
+    for id in ids { d.spawn(.Recover { id: id.clone() }) }
+    for left in lefts { d.spawn(.Cleanup { left: left.clone() }) }
+}
+
+fn probe_loop(d: Daemon) needs { State } {
+    while !d.is_stopped() {
+        for hi in 0..d.cfg.hosts.len() { d.spawn(.Probe { hi }) }
+        d.pause(d.cfg.probe_interval_secs.saturating_mul(SEC))
+    }
+}
+
+fn dispatch_loop(d: Daemon) needs { State } {
+    while !d.is_stopped() {
+        dispatch_once(d)
+        let _ = d.wake.recv_timeout(SEC)
+    }
+}
+
+fn save_loop(d: Daemon) needs { State } {
+    let swept = std.sys.Clock.now()
+    loop {
+        d.pause(2 * SEC)
+        if d.is_stopped() { return }
+        d.persist()
+        if std.sys.Clock.now() - swept > 600 * SEC {
+            swept = std.sys.Clock.now()
+            d.spawn(.SweepSnapshots)
+            d.sweep_out(OUT_TTL)
+            d.spawn(.SweepBytes)
+        }
+    }
+}
+
+/// Sleep for `ns`, or until the daemon has shut down.
+fn Daemon.pause(d: Daemon, ns: u64) needs { std.sys.Clock } {
+    let end = std.sys.Clock.now().saturating_add(ns)
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= end || d.is_stopped() { return }
+        std.time.sleep(std.time.nanos(std.num.min(end - now, LOOK_EVERY)))
+    }
+}
