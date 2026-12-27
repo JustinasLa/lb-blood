@@ -6,8 +6,6 @@ lb-blood is [loadbearer](https://github.com/JustinasLa/loadbearer) rewritten 1:1
 
 ## Install
 
-<!-- TODO(lead): confirm the install line works (install.sh in this repo, a published release) -->
-
 ```sh
 curl -fsSL https://raw.githubusercontent.com/JustinasLa/lb-blood/main/install.sh | sh
 sudo ln -sf ~/.local/bin/lb /usr/local/bin/lb        # so non-login shells (and agents) find it
@@ -21,8 +19,7 @@ lb run --gpus 0.5 --gpu-mem 3G -- 'python eval.py'  # half a GPU, with 3 GB of i
 lb run --mem 4G -- './sim'                          # only where 4 GB of RAM is free
 ```
 
-<!-- TODO(lead): confirm this paragraph and the two settings against the final install.sh and release files -->
-**install.sh** downloads the Linux x86-64 archive from the latest [GitHub release](https://github.com/JustinasLa/lb-blood/releases), checks it against the release's `SHA256SUMS` (it stops on a mismatch) and installs `lb` into `~/.local/bin`, replacing an older one. It changes nothing else: `lb init` then writes the config and the systemd unit. Settings, as environment variables before `sh`:
+**install.sh** detects the OS and CPU, downloads `lb-<target>.tar.gz` from the latest [GitHub release](https://github.com/JustinasLa/lb-blood/releases), checks it against the release's `SHA256SUMS` (it stops on a mismatch) and installs `lb` into `~/.local/bin`, replacing an older one. It changes nothing else: `lb init` then writes the config and the systemd unit. Settings, as environment variables before `sh`:
 
 | Variable | Default | |
 |---|---|---|
@@ -31,7 +28,15 @@ lb run --mem 4G -- './sim'                          # only where 4 GB of RAM is 
 
 To read the script before running it: `curl -fsSLO https://raw.githubusercontent.com/JustinasLa/lb-blood/main/install.sh`, then `sh install.sh`.
 
-**Prebuilt binaries**: Linux x86-64 only. <!-- TODO(lead): confirm, with the archive name, static or glibc (and its oldest version), the oldest CPU it runs on, and what tested it --> There is no prebuilt `lb` for Linux on Arm, macOS or Windows; the original has them. Windows machines don't need `lb` to run jobs: they are reached over SSH.
+**Windows** (the client only; the daemon needs Linux), in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/JustinasLa/lb-blood/main/install.ps1 | iex
+```
+
+It installs `lb.exe` into `%USERPROFILE%\.local\bin` and adds that to your user PATH (`LB_NO_MODIFY_PATH=1` skips that). In Git Bash, the `install.sh` line above does the same, without the PATH change. Windows machines don't need `lb` to run jobs: they are reached over SSH.
+
+**Prebuilt targets**: `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` (static, so they don't depend on the distro's libc), `aarch64-apple-darwin` and `x86_64-apple-darwin` (macOS 15 or newer), and `x86_64-pc-windows-msvc` (Windows 10 or newer). The x86-64 ones don't need AVX2, which Blood's own default does. macOS and Windows get the CLI, to submit jobs to a daemon elsewhere with `--url`; neither is a supported daemon, and macOS isn't a host yet (see [Limitations](#limitations)). Every target is run natively in CI and installed through `install.sh` or `install.ps1` before a release is published (the Intel Mac one is cross-compiled on Apple silicon, the others are built natively). Linux and macOS archives are `.tar.gz` holding `lb`; the Windows one is a `.zip` holding `lb.exe`; each also holds `README.md` and has a `.sha256` next to it.
 
 **From source** ([Blood](https://github.com/anomalyco/blood) v0.0.24 on your `PATH`, clang 18 and git). lb-blood is pinned to that Blood version, because Blood still changes in ways that break programs:
 
@@ -40,7 +45,7 @@ git clone https://github.com/JustinasLa/lb-blood && cd lb-blood
 ./build.sh && mkdir -p ~/.local/bin && install -m 755 lb ~/.local/bin/lb
 ```
 
-`./build.sh -o OUT` writes the binary somewhere else, and any further flags go to `blood build`. <!-- TODO(lead): confirm a build from a clean clone, and on which systems -->
+`./build.sh -o OUT` writes the binary somewhere else, and any further flags go to `blood build`. The build needs the network once, for the packages in `package.lock`. Blood builds for CPUs with AVX2 unless `BLOOD_CPU=generic` is set.
 
 Then `lb init` as above; the unit it writes runs whichever `lb` you started it with.
 
@@ -96,25 +101,23 @@ AI agents: `lb guide` prints a compact cheat sheet, and `lb setup-agents` instal
 
 `lb` is one binary with three roles: the **daemon** (`lb serve`, on one always-on machine), **workers** (the machines that run jobs; nothing is installed on them) and the **client** (every other `lb` command, which talks to the daemon over HTTP).
 
-<!-- TODO(lead): the daemon and client rows depend on what lb-blood was built and run on -->
-
 | | Linux | macOS | Windows | WSL2 |
 |---|---|---|---|---|
-| Daemon (`lb serve`) | supported | untested | no | untested |
+| Daemon (`lb serve`) | supported | untested | no | supported |
 | Worker host | supported | no | supported | supported |
-| Client (`lb run`, `lb hosts`, ...) | supported | untested | untested | untested |
+| Client (`lb run`, `lb hosts`, ...) | supported | lightly tested | supported | supported |
 
 - **Daemon**: Linux with the system `ssh` client, `git` (for `--here` snapshots), GNU `df`, and systemd user units for the service (`lb init` sets it up, or copy `deploy/loadbearer.service`; without systemd, run `lb serve` under any supervisor that sends SIGTERM to stop it). The daemon can also be one of the worker hosts (a host with no `ssh`, run through `sh`). `lb colab setup` also needs `ssh-keygen`, `ssh-keyscan`, `ss` and an sshd that Colab can reach.
   - macOS: untested: there is no launchd unit, BSD `df` has no `--output`, so the daemon's own free-disk check is missing, and the Mac can't also be a worker.
   - Windows: `lb serve` refuses to start. Windows OpenSSH has no `ControlMaster`, and the daemon relies on SIGTERM and Unix file modes. Run the daemon on a Linux machine or in WSL.
-  - WSL2: it is Linux, so it should work, but the service needs systemd enabled in the distro (`[boot] systemd=true` in `/etc/wsl.conf`), and the distro has to stay running.
+  - WSL2: it is Linux, and what lb-blood was developed and tested on (Ubuntu 24.04), but the service needs systemd enabled in the distro (`[boot] systemd=true` in `/etc/wsl.conf`), and the distro has to stay running.
 - **Every worker**: reachable from the daemon with `ssh -o BatchMode=yes <alias>`, so key login with no password or passphrase prompt (an ssh agent is fine), with the host key already in `known_hosts`. Test it with `ssh -o BatchMode=yes <alias> true`; `lb doctor` prints the same kind of command for a host that is offline.
 - **Linux workers**: bash 4 or newer, GNU coreutils (`nproc`, `df --output`, `base64 -w`, `du`), `awk`, `tar` and `/proc` (`/proc/stat`, `/proc/meminfo`, `/proc/loadavg`). `gzip` is optional (`--out` archives are compressed when it is there). `git` for `--repo` and `--here`. `renice` and `ionice` (util-linux) for `low_cpu_priority`; without them jobs run at normal priority.
-- **Windows workers**: the OpenSSH server (an optional Windows feature), with cmd or PowerShell as its default shell, and [Git for Windows](https://gitforwindows.org/): jobs run in its Git Bash (`C:\PROGRA~1\Git\bin\bash.exe -s`), which brings bash, coreutils, `tar`, `gzip` and `git`. The probe calls `powershell.exe` for load and memory, and cancel uses `taskkill`, both part of Windows. No WSL needed. The original is tested on Windows 11 with Git for Windows' bash 5.2.<!-- TODO(lead): say if lb-blood ran jobs on a Windows host -->
+- **Windows workers**: the OpenSSH server (an optional Windows feature), with cmd or PowerShell as its default shell, and [Git for Windows](https://gitforwindows.org/): jobs run in its Git Bash (`C:\PROGRA~1\Git\bin\bash.exe -s`), which brings bash, coreutils, `tar`, `gzip` and `git`. The probe calls `powershell.exe` for load and memory, and cancel uses `taskkill`, both part of Windows. No WSL needed. Tested on Windows 11 with Git for Windows' bash, reached through an sshd in WSL rather than Windows' own.
 - **WSL2 (or WSL1) workers**: a distro reached through its Windows machine's ssh alias, with `shell = "wsl.exe -d <distro> -- bash -s"`. The distro needs what a Linux worker needs. See [WSL hosts](#wsl-hosts).
 - **macOS workers**: not supported. The probe reads `/proc` and uses GNU `nproc` and `df`, the worker script needs bash 4 or newer (macOS ships 3.2), and `os` in the config can only be `linux` or `windows`.
-- **GPU workers**: NVIDIA: the driver's `nvidia-smi` on the job shell's `PATH` (Linux, WSL2 and Windows Git Bash all have it). AMD: ROCm's `rocm-smi` or `amd-smi` on the `PATH`, which means a Linux host: neither exists on Windows, and AMD doesn't support them inside WSL. AMD support is tested against the JSON these tools print as documented, not on AMD hardware.<!-- TODO(lead): confirm the ported tests cover this --> Intel GPUs aren't scheduled.
-- **Client**: any machine that can reach the daemon's HTTP port. It needs `git` for `--here`, and nothing else. The daemon listens on `127.0.0.1`, so from another machine use an ssh tunnel (`ssh -L 7878:127.0.0.1:7878 <daemon machine>`) or bind it to a private address with a `token` (see [Security](#security)), then point the client at it with `--url`/`LB_URL` and `--token`/`LB_TOKEN`. An `https://` URL works too, but goes through Blood's unaudited TLS library: prefer the tunnel or Tailscale (see [SECURITY.md](SECURITY.md#https-daemon-urls)). There is no prebuilt client for macOS or Windows, and building one there is untested; the original's client speaks the same wire format.
+- **GPU workers**: NVIDIA: the driver's `nvidia-smi` on the job shell's `PATH` (Linux, WSL2 and Windows Git Bash all have it). AMD: ROCm's `rocm-smi` or `amd-smi` on the `PATH`, which means a Linux host: neither exists on Windows, and AMD doesn't support them inside WSL. AMD support is tested against the JSON these tools print as documented, not on AMD hardware. Intel GPUs aren't scheduled.
+- **Client**: any machine that can reach the daemon's HTTP port. It needs `git` for `--here`, and nothing else. The daemon listens on `127.0.0.1`, so from another machine use an ssh tunnel (`ssh -L 7878:127.0.0.1:7878 <daemon machine>`) or bind it to a private address with a `token` (see [Security](#security)), then point the client at it with `--url`/`LB_URL` and `--token`/`LB_TOKEN`. An `https://` URL works too, but goes through Blood's unaudited TLS library: prefer the tunnel or Tailscale (see [SECURITY.md](SECURITY.md#https-daemon-urls)). On macOS, CI only checks that the client starts, installs and can ask a daemon for its hosts. The original's client speaks the same wire format.
 - **Colab**: a runtime paid for with compute units, and an sshd on the daemon's machine that Colab can reach. See [COLAB.md](COLAB.md).
 - **Building**: Blood v0.0.24 (`toolchain` in `package.blood`), clang 18 and git.
 
@@ -309,6 +312,18 @@ The full model is in [SECURITY.md](SECURITY.md). In short:
 - Hosts are Linux or Windows (Git Bash); `os` has no macOS value. The daemon runs on Linux, as a systemd user unit.
 - One daemon on one machine holds the queue. While it is down, nothing new is dispatched; running jobs keep running and are picked up when it comes back (see **Daemon restarts**).
 
+### Differences from the original
+
+lb-blood is compared with loadbearer by running both (see [Development](#development)). Known differences:
+
+- Some error messages are worded differently: a config file with broken TOML, a request with bad JSON, a listen address in brackets (`[::1]`), and errors of `man --dir`. Exit codes and HTTP statuses are the same, but for a malformed `Host` header: 400 instead of 403.
+- An `https://` daemon URL goes through Blood's own TLS: TLS 1.3 only, over IPv4 only, unaudited, and answers arrive whole instead of as they come. The time limit for connecting leaves out the DNS lookup.
+- Each connection to the daemon holds a thread, for at most 90 s while idle. About 350 fit at once; the original has no such limit.
+- `lb` refuses paths that aren't valid UTF-8.
+- `lb hosts` asks for the hosts and the daemon's health one after the other, not at once.
+- A cancel can take up to 0.1 s longer to reach the job.
+- The macOS build needs macOS 15.
+
 ## Compared with other tools
 
 What each one is for, and where lb differs. Facts about the other tools are from their own docs.
@@ -398,11 +413,20 @@ lb doctor                             # its version check passes once both match
 
 ## Development
 
-Tests: `blood test` (unit tests, ported from the original's). <!-- TODO(lead): confirm the command, what is covered, and which of the original's integration, restart, init and doc tests are ported -->
+Tests, all of which CI runs (the last three need Python 3 and a built `lb`):
+
+```sh
+blood test src                  # unit tests, ported from the original's
+python3 tests/integration.py ./lb   # real daemons with fake local hosts: tests/integration.rs, test for test
+python3 tests/restart.py ./lb       # lb restart, with a fake systemd
+python3 tests/init.py ./lb          # lb init, with fake systemd and ssh
+```
+
+`tests/compare/` runs the original's `lb` and this one side by side and prints what differs: command lines (`cli.py`, `cli_run.py`), the HTTP API (`api.py`), and init, restart, doctor and setup-agents (`admin.py`). It needs a build of the original, so CI doesn't run it.
 
 Blood sources are in `src/`, one file per module of the original, with its tests next to it in `NAME_tests.blood`. A change in behaviour belongs in the original first: this repo follows it. The pictures in `docs/img` come from [`docs/img/gen.py`](img/gen.py).
 
-**Releases** <!-- TODO(lead): write down how releases are made (workflow or by hand), what is checked before publishing and which files are attached. The original's release workflow is not carried over here -->: set `version` in `package.blood`, merge, then tag that commit and push the tag. A change to the config, the HTTP API, `--json` or `state_dir` says what users must do at the top of the release notes:
+**Releases** come from tags: `.github/workflows/release.yml` builds every target, runs each binary, installs each archive through the install scripts from a local server (a bad checksum has to be refused) and only then publishes the release with the archives and `SHA256SUMS`. Pull requests that touch the workflow or an install script run the same without publishing. To release, set `version` in `package.blood`, merge, then tag that commit and push the tag (the workflow refuses a tag that doesn't match the version). A change to the config, the HTTP API, `--json` or `state_dir` says what users must do at the top of the release notes:
 
 ```sh
 git tag v0.1.0 && git push origin v0.1.0
