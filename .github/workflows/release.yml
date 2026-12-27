@@ -58,7 +58,7 @@ jobs:
         run: |
           blood pkg fetch
           exe=lb; if [ "$RUNNER_OS" = Windows ]; then exe=lb.exe; fi
-          ./build.sh -o $exe --release --target ${{ matrix.blood }}
+          BLOOD_CPU=generic ./build.sh -o $exe --release --target ${{ matrix.blood }}
       - name: smoke test
         if: matrix.run
         shell: bash
