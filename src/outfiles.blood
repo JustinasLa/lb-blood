@@ -1,0 +1,176 @@
+/// `--out`: result files a job sends back.
+///
+/// After the command, the worker tars the files that match the job's globs and prints the archive as
+/// base64 marker lines; the daemon keeps it as `state_dir/out/<id>.tar` until the CLI fetches it.
+/// This module unpacks such an archive on the submitter's side, strictly: only regular files and
+/// directories, only paths that stay inside the destination.
+namespace lb.outfiles
+
+/// Most bytes of `--out` files one job sends back.
+pub const MAX_OUT: u64 = 256 * 1024 * 1024
+
+/// What [[extract]] did.
+@derive(Eq, Show)
+pub struct Extracted {
+    /// Files written, relative to the destination, with `/` separators.
+    pub files: Vec<str> = []
+    pub bytes: u64 = 0
+    /// Entries left out, with the reason.
+    pub skipped: Vec<str> = []
+}
+
+fn field(b: [u8]) -> str { std.text.from_utf8_lossy(b[..std.bytes.find_byte(b, 0, b.len(), 0)]) }
+
+fn octal(b: [u8]) -> u64 fails { lb.Fail } {
+    if !b.is_empty() && b[0] & 0x80 != 0 { fail lb.Fail.new("archive entry too large") }
+    let s = std.text.trim_bytes(field(b), { c => c == ' ' })
+    if s.is_empty() { return 0 }
+    // Rust's `from_str_radix` takes a leading `+`.
+    let digits = std.text.strip_prefix(s, "+") ?? s.clone()
+    let n: u64 = 0
+    let ok = !digits.is_empty()
+    for i in 0..digits.len() {
+        let c = digits.byte(i)
+        if c < '0' || c > '7' || n >= 1 << 60 {
+            ok = false
+            break
+        }
+        n = n * 8 + (c - '0').to_u64()
+    }
+    // Quoted as JSON, which is Rust's `{:?}` but for rare control characters.
+    if !ok { fail lb.Fail.new("bad number ${std.json.encode(s)} in archive") }
+    n
+}
+
+/// `name` split into safe components, or None if it would leave the destination (absolute, `..`,
+/// drive letters, backslashes).
+pub fn safe_parts(name: str) -> Option<Vec<str>> {
+    if name.starts_with("/") || name.contains("\\") || name.contains(":") || name.contains("\0") { return .None }
+    let parts: Vec<str> = []
+    for p in name.split("/") {
+        if p == ".." { return .None }
+        if !p.is_empty() && p != "." { parts.push(p.clone()) }
+    }
+    if parts.is_empty() { .None } else { .Some(parts) }
+}
+
+/// The `path` and `linkpath` of a pax extended header (records of `<len> key=value\n`; the last of
+/// each counts).
+fn pax(data: [u8]) -> (Option<str>, Option<str>) {
+    let path: Option<str> = .None
+    let link: Option<str> = .None
+    let at: u64 = 0
+    while at < data.len() {
+        let rest = data[at..]
+        let sp = std.bytes.find_byte(rest, 0, rest.len(), ' ')
+        if sp == rest.len() { break }
+        let len = std.num.parse_u64(std.bytes.to_str(rest[..sp]) ?? "") ?? 0
+        if len <= sp || len > rest.len() { break }
+        let rec = std.text.from_utf8_lossy(rest[sp + 1..len])
+        while rec.ends_with("\n") { rec = rec[..rec.len() - 1].clone() }
+        let eq = std.text.find(rec, "=") ?? rec.len()
+        if rec[..eq] == "path" && eq < rec.len() { path = .Some(rec[eq + 1..].clone()) }
+        if rec[..eq] == "linkpath" && eq < rec.len() { link = .Some(rec[eq + 1..].clone()) }
+        at += len
+    }
+    (path, link)
+}
+
+fn make_dir(dir: str) needs { std.sys.Fs } fails { lb.Fail } {
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { kind, .. } => fail lb.Fail.new("cannot create $dir: $kind")
+    }
+}
+
+/// Writes one file and the directories above it; `exec` makes it runnable (mode 755).
+fn write(path: str, bytes: [u8], exec: bool) needs { std.sys.Fs } fails { lb.Fail } {
+    if (try std.path.parent(path)) is .Ok(dir) { make_dir(dir)? }
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o666)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+        if exec { let _ = try std.sys.set_file_mode(fd, 0o755) }
+    } catch { std.sys.IoError { kind, .. } => fail lb.Fail.new("cannot write $path: $kind") }
+}
+
+fn is_zero(b: [u8]) -> bool {
+    for c in b { if c != 0 { return false } }
+    true
+}
+
+/// Unpack a tar archive (as made by GNU tar) into `dest`.
+pub fn extract(tar: [u8], dest: str) -> Extracted needs { std.sys.Fs } fails { lb.Fail } {
+    let x = Extracted {}
+    let pos: u64 = 0
+    let long_name: Option<str> = .None
+    let long_link: Option<str> = .None
+    let written: Map<str, str> = Map.new()
+    while pos + 512 <= tar.len() {
+        let h = tar[pos..pos + 512]
+        if is_zero(h) { break }
+        let size = octal(h[124..136])?
+        let kind = h[156]
+        let data_start = pos + 512
+        if size > tar.len() - data_start { fail lb.Fail.new("the archive is cut short") }
+        let data = tar[data_start..data_start + size]
+        pos = data_start + (size + 511) / 512 * 512
+
+        let name = field(h[0..100])
+        // POSIX ustar has a name prefix here; GNU's "ustar  " format doesn't.
+        if h[257..263] == b"ustar\0" {
+            let prefix = field(h[345..500])
+            if !prefix.is_empty() { name = "$prefix/$name" }
+        }
+        let link = field(h[157..257])
+        if kind == 'L' {
+            long_name = .Some(field(data))
+            continue
+        }
+        if kind == 'K' {
+            long_link = .Some(field(data))
+            continue
+        }
+        if kind == 'x' {
+            let p = pax(data)
+            if p.0 is .Some(n) { long_name = .Some(n.clone()) }
+            if p.1 is .Some(l) { long_link = .Some(l.clone()) }
+            continue
+        }
+        if kind == 'g' { continue }
+        if std.mem.replace(mut long_name, .None) is .Some(n) { name = n }
+        if std.mem.replace(mut long_link, .None) is .Some(l) { link = l }
+        let .Some(parts) = safe_parts(name) else {
+            x.skipped.push("$name (path leaves the output dir)")
+            continue
+        }
+        let rel = std.text.join(parts, "/")
+        let path = std.path.join(dest, rel)
+        if kind == '0' || kind == 0 || kind == '7' {
+            // The mode is read after the write, as in Rust: a bad one leaves the file there.
+            let mode = try octal(h[100..108])
+            let exec = match mode { .Ok(m) => m & 0o111 != 0, .Err(_) => false }
+            write(path, data, exec)?
+            let _ = mode?
+            x.bytes += size
+            written.insert(rel.clone(), path)
+            x.files.push(rel)
+        } else if kind == '5' {
+            make_dir(path)?
+        } else if kind == '1' {
+            // A hard link to a file earlier in this archive.
+            let from: Option<str> = if safe_parts(link) is .Some(p) { written.lookup(std.text.join(p, "/")) } else { .None }
+            let bytes: Option<Vec<u8>> = if from is .Some(f) { (try std.sys.Fs.read(f)).ok() } else { .None }
+            if bytes is .Some(b) {
+                write(path, b, false)?
+                x.bytes += b.len()
+                written.insert(rel.clone(), path)
+                x.files.push(rel)
+            } else {
+                x.skipped.push("$name (link to $link)")
+            }
+        } else {
+            x.skipped.push("$name (not a regular file)")
+        }
+    }
+    x
+}

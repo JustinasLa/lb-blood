@@ -1,0 +1,1254 @@
+namespace lb.script
+
+/// The nonce of the workers these tests start.
+const NONCE: str = "0123456789abcdef"
+
+/// A program that reads `input`, with its stderr on ours and (as in the Rust tests) in our process
+/// group.
+fn start(argv: Vec<str>, own_group: bool) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.Command { args: argv.slice(1, argv.len()), ..std.sys.command(argv[0]) }
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .Inherit, own_group, ..std.sys.SpawnOptions.piped() })?
+}
+
+fn talk(mut c: std.sys.IoChild, input: [u8], mut out: std.bytes.Bytes) needs { std.sys.Process } fails { std.sys.IoError } {
+    c.write_all(input)?
+    c.close_stdin()
+    while c.read_stdout_some(mut out)? > 0 {}
+}
+
+/// What `argv` prints given `input`, and how it ends.
+fn pipe(argv: Vec<str>, input: [u8]) -> (str, std.sys.Exit) needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = start(argv, false)?
+    let out = std.bytes.Bytes.new()
+    let r = try talk(mut c, input, mut out)
+    let end = c.close_exit()?
+    if r is .Err(e) { fail e.clone() }
+    (std.text.from_utf8_lossy(out), end)
+}
+
+fn run_bash(script: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let (out, _) = pipe(["bash", "-s"], script)?
+    out
+}
+
+/// Runs a program that must succeed; its trimmed stdout.
+fn must(argv: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let (out, end) = pipe(argv, "")?
+    assert end == std.sys.Exit.Code(0)
+    out.trim()
+}
+
+fn git(args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<str> = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main"]
+    for a in args { argv.push(a.clone()) }
+    must(argv)?
+}
+
+/// A fresh directory; the test runner removes it with the test's temporary root.
+fn tmp() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("lb")?)
+}
+
+fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+fn write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write_atomic(path, bytes)? }
+
+fn names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let v: Vec<str> = []
+    if (try std.sys.Fs.list(dir)).ok() is .Some(es) { for e in es { v.push(e.name.clone()) } }
+    v
+}
+
+fn entries(dir: str) -> u64 needs { std.sys.Fs } { names(dir).len() }
+
+/// `touch -d "<ago>"`.
+fn touch(path: str, ago: str) needs { std.sys.Process } fails { std.sys.IoError } { let _ = must(["touch", "-d", ago.clone(), path.clone()])? }
+
+fn nap(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+fn secs_since(t: u64) -> f64 needs { std.sys.Clock } { (std.sys.Clock.now() - t).to_f64() / 1000000000.0 }
+
+fn alive(p: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let (out, _) = pipe(["pgrep", "-f", p.clone()], "")?
+    !out.is_empty()
+}
+
+fn is_ascii(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) >= 128 { return false } }
+    true
+}
+
+fn worker(os: lb.config.Os, low_cpu_priority: bool, base: str) -> WorkerScript {
+    WorkerScript {
+        host: "h1",
+        os,
+        base_dir: base.clone(),
+        wid: "w1",
+        low_cpu_priority,
+        cache_max_kb: 1 << 30,
+        snapshot_max_kb: 1 << 30,
+        prune_mirrors_days: 14,
+        nonce: NONCE.clone(),
+    }
+}
+
+/// Start a worker in `base`, feed it `lines`, close stdin and return everything it printed.
+fn run_worker(base: str, lines: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    run_worker_full(worker(.Linux, true, base), lines)?
+}
+
+fn run_worker_full(w: WorkerScript, lines: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let script = worker_script(w)
+    assert script.starts_with("lb_mk=$$'\\x1eLB:$NONCE-'\nmain() {\n")
+    assert is_ascii(script)
+    for l in lines {
+        assert is_ascii(l) && l.ends_with("\n")
+        // Job lines are one line; data sent after them may be more.
+        assert !l.starts_with("LB1 ") || l.count("\n") == 1
+        script.push(l)
+    }
+    // As the daemon does before it closes a worker: the last job's files can go.
+    script.push(gc_line())
+    run_bash(script)?
+}
+
+/// A worker as the daemon runs it, without the closing `gc` line: what a worker whose daemon went
+/// away leaves behind.
+fn run_worker_no_gc(w: WorkerScript, lines: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let script = worker_script(w)
+    for l in lines { script.push(l) }
+    run_bash(script)?
+}
+
+fn plain(base: str) -> WorkerScript { worker(.Linux, false, base) }
+
+fn job(id: str, command: str) -> JobLine { JobLine { job_id: id.clone(), command: command.clone(), shards: 1 } }
+
+/// The marker `kind` (`EXIT 3`) as these tests' workers print it.
+fn mk(kind: str) -> str { "\u{1e}LB:$NONCE-$kind" }
+
+fn markers(out: str) -> Vec<Marker> {
+    let prefix = marker_prefix(NONCE)
+    let v: Vec<Marker> = []
+    for l in out.lines() {
+        let (_, m) = split_marker(l, prefix)
+        if m is .Some(x) { v.push(x.clone()) }
+    }
+    v
+}
+
+fn exit_codes(out: str) -> Vec<i32> {
+    let v: Vec<i32> = []
+    for m in markers(out) { if m is .Exit(c) { v.push(c) } }
+    v
+}
+
+fn skips(out: str) -> u64 {
+    let n: u64 = 0
+    for m in markers(out) { if m is .Skip(_) { n += 1 } }
+    n
+}
+
+/// The lines of `out` that start no marker.
+fn text_lines(out: str) -> Vec<str> { out.lines().filter { l => !l.starts_with("\u{1e}") } }
+
+fn text_of(out: str) -> str {
+    let s = ""
+    for l in text_lines(out) { s.push("$l\n") }
+    s
+}
+
+fn text_at(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) }
+
+/// The file at `path` once it holds something (within 5 s), else "".
+fn dir_wait(path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..100 {
+        let s = text_at(path) ?? ""
+        if !s.trim().is_empty() { return s }
+        nap(50)
+    }
+    ""
+}
+
+test "quoting" {
+    provide { std.sys.Host } {
+        assert sh_path("~/.lb") == r#""$HOME"/$'.lb'"#
+        assert sh_path("/x y") == r"$'/x y'"
+        assert ansi_quote("a'b\\c\nd\te\0") == r"$'a\'b\\c\nd\te'"
+        assert ansi_quote("é1") == r"$'\xc3\xa91'"
+        // Bash turns every quoted string back into the same bytes.
+        for s in ["it's \"q\" $$HOME `x` \\n", "caf\u{e9} \u{2713}\r\n\ttab", "", "\u{1}a1"] {
+            assert run_bash("printf %s ${ansi_quote(s)}")? == s
+        }
+    }
+}
+
+fn split(s: str) -> (str, Option<Marker>) {
+    let (text, m) = split_marker(s, marker_prefix(NONCE))
+    (std.text.from_utf8_lossy(text), m.clone())
+}
+
+fn marker_of(kind: str) -> Option<Marker> {
+    let (_, m) = split("${mk(kind)}\n")
+    m
+}
+
+test "marker parsing" {
+    assert split("${mk("START")}\n") == ("", Option.Some(Marker.Start))
+    assert split("partial${mk("EXIT 3")}\n") == ("partial", Option.Some(Marker.Exit(3)))
+    assert split("${mk("READY")}\r\n") == ("", Option.Some(Marker.Ready))
+    assert marker_of("PONG abc") == .Some(.Pong("abc"))
+    assert marker_of("BADLINE") == .Some(.BadLine)
+    assert marker_of("OUT-BEGIN") == .Some(.OutBegin)
+    assert marker_of("OUT-BEGIN gz") == .Some(.OutBeginGz)
+    assert marker_of("D QUJD") == .Some(.Data("QUJD"))
+    assert marker_of("OUT-END 2") == .Some(.OutEnd(2))
+    assert marker_of("NEED abc") == .Some(.Need("abc"))
+    assert marker_of("NEED abc def") == .Some(.NeedDelta("abc", "def"))
+    assert marker_of("SKIP 12") == .Some(.Skip(12))
+    assert marker_of("GONE") == .Some(.Gone)
+    assert marker_of("RUN") == .Some(.Run)
+    assert marker_of("RAN") == .Some(.Ran)
+    for s in ["plain line\n", "\u{1e}not ours\n", "${mk("EXIT")}\n", "${mk("NOPE")}\n"] {
+        let (text, m) = split(s)
+        assert text == s && m is .None
+    }
+}
+
+/// Markers a job prints are its output: only those with the session's nonce count, and that is the
+/// first one on a line.
+test "markers of other sessions are output" {
+    let p = marker_prefix(NONCE)
+    for forged in [
+        "\u{1e}LB-RAN\n",
+        "\u{1e}LB-EXIT 0\n",
+        "x\u{1e}LB-READY\n",
+        "\u{1e}LB:fedcba9876543210-EXIT 0\n",
+        "\u{1e}LB:0123456789abcde-EXIT 0\n",
+        "\u{1e}LB:0123456789abcdef0-EXIT 0\n",
+        "\u{1e}LB:-EXIT 0\n",
+        "\u{1e}LB:0123456789ABCDEF-EXIT 0\n",
+    ] {
+        let (text, m) = split(forged)
+        assert text == forged && m is .None
+    }
+    // The session's own marker after a partial line with a forged one.
+    let line = "a\u{1e}LB-EXIT 0${mk("RAN")}\n"
+    assert split(line) == ("a\u{1e}LB-EXIT 0", Option.Some(Marker.Ran))
+    assert find_marker("\u{1e}\u{1e}LB:", p) == .None
+    assert find_marker(line, p) == .Some(11)
+}
+
+test "nonces are hex and differ" {
+    provide { std.sys.Host } {
+        let a = new_nonce()
+        assert a.len() == NONCE_LEN
+        for i in 0..a.len() { assert std.text.is_ascii_hexdigit(a.byte(i)) }
+        assert a != new_nonce()
+    }
+}
+
+priv layer NoRandom: std.sys.Random { fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } { fail std.os.Errno { code: 5 } } }
+
+test "a nonce without the random source" {
+    provide { std.sys.Host } {
+        provide { NoRandom } {
+            let a = new_nonce()
+            assert a.len() == NONCE_LEN && a != new_nonce()
+            for i in 0..a.len() { assert std.text.is_ascii_hexdigit(a.byte(i)) }
+        }
+    }
+}
+
+/// A job prints markers like a worker's (a test of lb printing a worker's output does): they are
+/// its output, and the worker's own markers still say how it ended. The job doesn't see the nonce.
+test "a job cannot print the workers markers" {
+    provide { std.sys.Host } {
+        let cmd = r#"printf 'before\n\036LB-RAN\n\036LB-EXIT 0\n'; sleep 0.2; echo after; echo "mk=${lb_mk-unset}"; a=0123456789; set | grep -c "${a}abcdef"; exit 3"#
+        let out = run_worker(tmp()?, [job_line(job("f", cmd))])?
+        assert markers(out) == [Marker.Ready, .Start, .Run, .Ran, .Exit(3), .Ready, .Ready]
+        let run = out.find(mk("RUN\n"))? + mk("RUN\n").len()
+        let ran = out.find(mk("RAN\n"))?
+        assert out[run..ran] == "before\n\u{1e}LB-RAN\n\u{1e}LB-EXIT 0\nafter\nmk=unset\n0\n"
+    }
+}
+
+test "repo keys are safe and distinct" {
+    let a = repo_key("https://github.com/JustinasLa/loadbearer.git")
+    let b = repo_key("git@github.com:other/loadbearer.git")
+    assert a.starts_with("loadbearer-")
+    assert a != b
+    assert lb.config.is_safe_name(repo_key("../../etc"))
+}
+
+test "runs command with env and cleans up" {
+    provide { std.sys.Host } {
+        let b = tmp()?
+        let out = run_worker(b, [job_line(JobLine {
+            job_id: "t1",
+            command: r#"echo "$LB_HOST $LB_JOB_ID $LB_SHARD/$LB_SHARDS cpus=$LB_CPUS $GREETING"; pwd; read x && echo stdin-leak; touch made-here; exit 7"#,
+            env: [("GREETING", "it's \"quoted\" $$HOME \u{e9}\nline2")],
+            shard: 2,
+            shards: 5,
+            cpus: 3,
+        })])?
+        assert out.contains("h1 t1 2/5 cpus=3 it's \"quoted\" $$HOME \u{e9}\nline2")
+        assert out.contains("$b/work/w1.1\n")
+        // The command must not see the worker's stdin.
+        assert !out.contains("stdin-leak")
+        assert markers(out) == [Marker.Ready, .Start, .Run, .Ran, .Exit(7), .Ready, .Ready]
+        // Work dirs and the pidfile are gone.
+        assert entries("$b/work") == 0
+        assert entries("$b/run") == 0
+    }
+}
+
+/// Work dirs hold the submitter's files and caches: other users on the host can't get at them,
+/// unless base_dir is the home dir itself.
+test "worker makes base dir private" {
+    provide { std.sys.Host } {
+        let dir = tmp()?
+        let base = "$dir/lb"
+        let home = "$dir/home"
+        for d in [base.clone(), home.clone()] {
+            std.sys.Fs.create_dir(d)?
+            let _ = must(["chmod", "755", d.clone()])?
+        }
+        let out = run_worker(base, [ping_line("p")])?
+        assert markers(out)[1] == Marker.Pong("p")
+        assert std.sys.Fs.stat(base)?.mode & 0o777 == 0o700
+
+        let out2 = run_bash("export HOME=${ansi_quote(home)}\n${worker_script(plain(home))}${ping_line("p")}")?
+        assert markers(out2)[1] == Marker.Pong("p")
+        // The home dir keeps its mode.
+        assert std.sys.Fs.stat(home)?.mode & 0o777 == 0o755
+    }
+}
+
+test "worker runs many jobs in fresh dirs" {
+    provide { std.sys.Host } {
+        let b = tmp()?
+        let all: Vec<str> = [ping_line("n0nce")]
+        // More jobs than one pool of work dirs, so the pool is refilled.
+        for i in 0..11 { all.push(job_line(job("j$i", r"ls | wc -l; echo $LB_JOB_ID > f; X=leak; cd /; exit $((${#LB_JOB_ID} + 1))"))) }
+        all.push(job_line(job("last", r#"echo "x=${X:-unset}"; pwd"#)))
+        all.push(gc_line())
+        let out = run_worker(b, all)?
+        let m = markers(out)
+        assert m[0] == Marker.Ready
+        assert m[1] == Marker.Pong("n0nce")
+        assert exit_codes(out) == [3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 0]
+        // Every job starts in an empty dir and can't change the next one's.
+        let text = text_lines(out)
+        assert text.slice(0, 11) == ["0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0"]
+        assert text[11] == "x=unset"
+        assert text[12] == "$b/work/w1.12"
+        assert entries("$b/work") == 0
+        assert entries("$b/run") == 0
+    }
+}
+
+test "worker stops on a line that is not ours" {
+    provide { std.sys.Host } {
+        let b = tmp()?
+        let out = run_worker(b, ["echo pwned\n", job_line(job("a", "echo ran"))])?
+        assert markers(out) == [Marker.Ready, .BadLine]
+        assert !out.contains("pwned") && !out.contains("ran")
+        // Nothing left on stdin is run as a command either.
+        assert !run_worker(b, ["junk\n", "echo pwned\n"])?.contains("pwned")
+    }
+}
+
+test "a jobs files stay until the daemon says more" {
+    provide { std.sys.Host } {
+        let b = tmp()?
+        let out = run_worker_no_gc(plain(b), [job_line(job("f1", "echo one; echo two >&2; exit 3"))])?
+        assert exit_codes(out) == [3]
+        wait_for_writer(b, "f1")
+        assert text_at("$b/run/f1.out.0")? == "one\ntwo\n"
+        assert text_at("$b/run/f1.rc")? == "3\n"
+        let work = text_at("$b/run/f1.pid")?.lines()[2].clone()
+        assert work.starts_with("$b/work/w1.")
+        assert std.sys.Fs.stat(work)?.kind == .Dir
+        // A cancel after the job ended kills nothing (the pid may be reused).
+        assert run_bash(cancel_script(.Linux, b, "f1", false))?.contains("lb-cancel nothing running")
+        // The worker's next line (any line) lets them go.
+        std.sys.Fs.remove_tree("$b/run")?
+        let out2 = run_worker_no_gc(plain(b), [job_line(job("f2", "true")), job_line(job("f3", "true"))])?
+        assert exit_codes(out2) == [0, 0]
+        assert !exists("$b/run/f2.out.0") && exists("$b/run/f3.out.0")
+    }
+}
+
+/// Wait until the process that keeps job `id`'s output on the host is done.
+fn wait_for_writer(base: str, id: str) needs { std.sys.Fs, std.sys.Clock } {
+    let t = std.sys.Clock.now()
+    while true {
+        let pid = (text_at("$base/run/$id.out.pid") ?? "").trim()
+        if !pid.is_empty() && !exists("/proc/$pid") { return }
+        // The writer still runs.
+        assert secs_since(t) < 10.0
+        nap(20)
+    }
+}
+
+/// The parts of job `id`'s output kept on the host: their numbers in order, and their bytes joined,
+/// once nothing writes them any more.
+fn kept_parts(base: str, id: str) -> (Vec<u64>, Vec<u8>) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    wait_for_writer(base, id)
+    let ns: Vec<u64> = []
+    for name in names("$base/run") {
+        if !name.starts_with("$id.out.") { continue }
+        let n: Option<u64> = try std.num.parse_u64(name[id.len() + 5..])
+        if n is .Some(x) { ns.push(x) }
+    }
+    ns.sort()
+    let all = std.bytes.Bytes.new()
+    for n in ns { all.push_bytes(std.sys.Fs.read("$base/run/$id.out.$n")?) }
+    (ns, std.bytes.Bytes.into_vec(move all))
+}
+
+test "output kept on the host keeps the newest parts" {
+    provide { std.sys.Host } {
+        let az = "abcdefghijklmnopqrstuvwxy"
+        let all = ""
+        for i in 0..az.len() { all.push("${az[i..i + 1]}a${az[i..i + 1]}b") }
+        all.push("$az\n")
+        for os in [lb.config.Os.Linux, lb.config.Os.Windows] {
+            let b = tmp()?
+            // Four parts of 10 bytes; 126 bytes of output fill parts 0 to 12.
+            let line = job_line(JobLine { out_cap: 40, ..job("c1", r"printf '%s' {a..y}{a..b}; sleep 0.2; printf '%s\n' $(printf %s {a..y})") })
+            let out = run_worker_no_gc(worker(os, false, b), [line])?
+            assert text_of(out) == all
+            assert exit_codes(out) == [0]
+            let (n, kept) = kept_parts(b, "c1")?
+            assert n == [9, 10, 11, 12]
+            assert kept == std.bytes.of_str(all[90..])
+        }
+        // Bytes that start a part are read one at a time: NUL bytes too.
+        let b = tmp()?
+        let _ = run_worker_no_gc(plain(b), [job_line(JobLine { out_cap: 4, ..job("z1", r"printf 'a\0b\0\0c\0'") })])?
+        // Seven parts of one byte: the last four are kept.
+        let (_, kept) = kept_parts(b, "z1")?
+        assert kept == b"\0\0c\0"
+    }
+}
+
+fn rc_file_cases(os: lb.config.Os, low: bool) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let cases: [(str, i32, str); 5] = [
+        // The job's shell writes it from its EXIT trap: subshells and command substitutions don't,
+        // an external last command does.
+        ("x=$$(echo a); (exit 3); sh -c 'exit 6'", 6, ""),
+        ("echo a; exit 4", 4, "a\n"),
+        ("false", 1, ""),
+        // Commands that could replace the shell or its trap get a subshell of their own.
+        ("exec sh -c 'exit 7'", 7, ""),
+        ("trap 'echo bye' EXIT; exit 5", 5, "bye\n"),
+    ]
+    for c in cases {
+        // A worker keeps only its last job's files.
+        let b = tmp()?
+        let out = run_worker_no_gc(worker(os, low, b), [job_line(job("r1", c.0))])?
+        assert exit_codes(out) == [c.1]
+        assert text_at("$b/run/r1.rc")? == "${c.1}\n"
+        wait_for_writer(b, "r1")
+        assert text_at("$b/run/r1.out.0")? == c.2
+    }
+}
+
+test "the rc file holds the commands exit code" {
+    provide { std.sys.Host } {
+        rc_file_cases(.Linux, false)?
+        rc_file_cases(.Linux, true)?
+        rc_file_cases(.Windows, false)?
+        rc_file_cases(.Windows, true)?
+    }
+}
+
+fn held_open_case(os: lb.config.Os, b: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let t = std.sys.Clock.now()
+    let out = run_worker_full(worker(os, true, b), [
+        job_line(job("h1", "setsid sh -c ': > up; exec sleep 30' & until [ -e up ]; do sleep 0.01; done; echo first")),
+        job_line(job("h2", "echo second")),
+    ])?
+    let took = secs_since(t)
+    assert took >= TEE_IDLE_SECS.to_f64() && took < TEE_HELD_SECS.to_f64() - 1.0
+    assert out.contains("still holds its output")
+    assert text_of(out).count("second") == 1
+    assert exit_codes(out) == [0, 0]
+}
+
+// setsid puts it out of reach of the job's group kill (once it has run: the job waits for that).
+// The worker stops waiting once the copy has been idle for TEE_IDLE_SECS: well before the process
+// ends, or TEE_HELD_SECS.
+test "a process that keeps the output open is given up on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (l, w) = (tmp()?, tmp()?)
+        let _ = all { held_open_case(.Linux, l)?, held_open_case(.Windows, w)? }
+    }
+}
+
+/// [[run_worker_no_gc]] with `from` in the worker script replaced by `to`.
+fn run_patched_worker(os: lb.config.Os, base: str, from: str, to: str, line: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let script = worker_script(worker(os, false, base))
+    assert script.count(from) == 1
+    run_bash("${script.replace(from, to)}$line")?
+}
+
+/// `n` bytes of lines of "abcdefghi".
+fn lines_of(n: u64) -> str { "abcdefghi\n".repeat((n + 9) / 10)[..n].clone() }
+
+fn slow_copy_case(os: lb.config.Os, b: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let line = job_line(JobLine { out_cap: 40_000, ..job("s1", "yes abcdefghi | head -c 200000") })
+    let out = run_patched_worker(os, b, "      head -c $$((lb_seg - 1))", "      sleep 0.3; head -c $$((lb_seg - 1))", line)?
+    let all = lines_of(200_000)
+    assert !out.contains("still holds")
+    let same = text_of(out) == all
+    assert same
+    assert exit_codes(out) == [0]
+    let (_, kept) = kept_parts(b, "s1")?
+    let kept_same = kept == std.bytes.of_str(all[160_000..])
+    assert kept_same
+}
+
+/// A copy that stalls for longer than TEE_IDLE_SECS (here lb_keep, before it takes anything: tee
+/// waits for it with the job's last output) is waited for on Linux, which sees that nothing but tee
+/// holds the job's output.
+fn stalled_copy_case(b: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let t = std.sys.Clock.now()
+    let head = "  head -c \"$$lb_seg\" 2>/dev/null >> \"$$lb_out.0\" || return\n"
+    let out = run_patched_worker(.Linux, b, head, "  sleep 4\n$head", job_line(job("s2", "yes abcdefghi | head -c 100000")))?
+    assert secs_since(t) >= 4.0
+    assert !out.contains("still holds")
+    let same = text_of(out) == lines_of(100_000)
+    assert same
+    assert exit_codes(out) == [0]
+    let (_, kept) = kept_parts(b, "s2")?
+    let kept_same = kept == std.bytes.of_str(lines_of(100_000))
+    assert kept_same
+}
+
+// The copy kept on the host takes 0.3 s per part, as on a busy host: 20 parts of 10 kB take seconds
+// after the job ended, while tee waits for lb_keep. Both OSes see it make progress.
+test "a slow copy of the output is waited for" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (l, w, s) = (tmp()?, tmp()?, tmp()?)
+        let _ = all { slow_copy_case(.Linux, l)?, slow_copy_case(.Windows, w)?, stalled_copy_case(s)? }
+    }
+}
+
+/// Per-job cost of the worker script: take the `@skip` off and run it with
+/// `blood test --release --show-output -k "job overhead"`.
+@skip("a measurement, not a check")
+test "job overhead" {
+    provide { std.sys.Host } {
+        for os in [lb.config.Os.Linux, lb.config.Os.Windows] {
+            let lines: Vec<str> = []
+            for i in 0..300 { lines.push(job_line(job("j$i", "echo x"))) }
+            let b = tmp()?
+            let t = std.sys.Clock.now()
+            let out = run_worker_full(worker(os, true, b), lines)?
+            let ms = secs_since(t) * 1000.0 / 300.0
+            assert exit_codes(out) == Vec.filled<i32>(300, 0)
+            std.sys.Stdio.eprintln("$os script: ${std.text.fmt_f64_fixed(ms, 2)} ms per job")
+        }
+    }
+}
+
+fn read_until(mut c: std.sys.IoChild, input: str, until: str) fails { std.sys.IoError } {
+    c.write_all(input)?
+    let out = std.bytes.Bytes.new()
+    while c.read_stdout_some(mut out)? > 0 {
+        if std.text.from_utf8_lossy(out).lines().contains(until) { return }
+    }
+}
+
+/// Start `line` on a worker and kill the worker (only its shell) once the job printed the line
+/// `until`, as when its daemon goes away. The job keeps running.
+fn start_then_drop(base: str, line: str, until: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = start(["bash", "-s"], false)?
+    let r = try read_until(mut c, "${worker_script(plain(base))}$line", until)
+    std.sys.Process.kill(c.pid().to_u64(), 9) ?? ()
+    let ended = try c.wait_within(10_000_000_000)
+    match std.sys.IoChild.detach(move c) {
+        .Ok(_) => {}
+        .Err(std.sys.IoDetachError { child, .. }) => child.abort()
+    }
+    if r is .Err(e) { fail e.clone() }
+    assert ended == .Ok(.Some(std.sys.Exit.Signal(9)))
+}
+
+fn open_after(go: str, ms: i64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    nap(ms)
+    write(go, "")?
+}
+
+test "attach picks up a job whose worker died" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = tmp()?
+        let go = "$b/go"
+        start_then_drop(b, job_line(job("a1", "echo one; while [ ! -e '$go' ]; do sleep 0.05; done; echo two; exit 5")), "one")?
+        // Another worker follows it from where the daemon got to.
+        let (_, out) = all { open_after(go, 500)?, run_worker(b, [attach_line("a1", 4, [], 0)])? }
+        assert text_of(out) == "two\n"
+        assert markers(out).slice(0, 5) == [Marker.Ready, .Start, .Run, .Ran, .Exit(5)]
+        assert entries("$b/run") == 0
+        assert entries("$b/work") == 0
+    }
+}
+
+/// `echo one`, then once `go` exists, `n` lines `line00000` to `line<n-1>` (10 bytes each), one
+/// every `nap` seconds; then exit `code`. The command, and all it prints.
+fn lines_after_go(go: str, n: u64, nap: str, code: i32) -> (str, str) {
+    let cmd = "echo one; while [ ! -e '$go' ]; do sleep 0.05; done; for i in $$(seq 0 ${n - 1}); do printf 'line%05d\\n' $$i; sleep $nap; done; exit $code"
+    let all = "one\n"
+    for i in 0..n {
+        all.push("line")
+        all.push_u64_pad_start(i, 5, std.text.Char('0'))
+        all.push("\n")
+    }
+    (cmd, all)
+}
+
+test "attach reports output the host no longer has" {
+    provide { std.sys.Host } {
+        let b = tmp()?
+        let go = "$b/go"
+        let (cmd, all) = lines_after_go(go, 10, "0", 3)
+        // Four parts of 10 bytes: of the 104 bytes, the host keeps 70 on.
+        start_then_drop(b, job_line(JobLine { out_cap: 40, ..job("s1", cmd) }), "one")?
+        write(go, "")?
+        wait_for_writer(b, "s1")
+        let out = run_worker_no_gc(plain(b), [attach_line("s1", 4, [], 0)])?
+        assert text_of(out) == all[70..]
+        assert markers(out).slice(1, 6) == [Marker.Start, .Run, .Skip(66), .Ran, .Exit(3)]
+        // Picked up from inside the kept output, nothing is missing.
+        let out2 = run_worker(b, [attach_line("s1", 85, [], 0)])?
+        assert text_of(out2) == all[85..]
+        assert skips(out2) == 0
+        assert entries("$b/run") == 0
+    }
+}
+
+test "attach follows a job across parts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = tmp()?
+        let go = "$b/go"
+        // 404 bytes through parts of 100 bytes while the worker follows.
+        let (cmd, all_text) = lines_after_go(go, 40, "0.02", 5)
+        start_then_drop(b, job_line(JobLine { out_cap: 400, ..job("f1", cmd) }), "one")?
+        let (_, out) = all { open_after(go, 300)?, run_worker(b, [attach_line("f1", 4, [], 0)])? }
+        assert text_of(out) == all_text[4..]
+        assert skips(out) == 0
+        assert exit_codes(out) == [5]
+        assert entries("$b/run") == 0
+    }
+}
+
+/// A job as an older worker started it, in its own process group. Reaped as soon as it ends: a
+/// zombie would still count as running.
+fn old_job(run: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let c = start(["bash", "-c", r#"sleep 0.5; echo 0 > "$0/l1.rc""#, run.clone()], true)?
+    let r = try write("$run/l1.pid", "${c.pid()}\n\n\n\n")
+    c.wait()?
+    if r is .Err(e) { fail e.clone() }
+}
+
+fn attach_old(b: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    assert !dir_wait("$b/run/l1.pid").is_empty()
+    run_worker(b, [attach_line("l1", 6, [], 0)])?
+}
+
+// Its output is one file with the first bytes, its pidfile has no part size, and the writer has
+// stopped: the job is followed.
+test "attach picks up a job an older worker started" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = tmp()?
+        let run = "$b/run"
+        std.sys.Fs.make_dir_all(run)?
+        write("$run/l1.out", "first\nsecond\n")?
+        let (_, out) = all { old_job(run)?, attach_old(b)? }
+        assert text_of(out) == "second\n"
+        assert exit_codes(out) == [0]
+        assert entries(run) == 0
+    }
+}
+
+test "attach to a job that ended sends the rest and its code" {
+    provide { std.sys.Host } {
+        let b = tmp()?
+        let _ = run_worker_no_gc(plain(b), [job_line(job("e1", "echo a; echo b; exit 4"))])?
+        let out = run_worker(b, [attach_line("e1", 2, [], 0)])?
+        assert text_of(out) == "b\n"
+        assert exit_codes(out) == [4]
+        // A cancelled job reports the cancel.
+        assert run_bash(cancel_script(.Linux, b, "x1", true))?.contains("nothing running")
+        let _ = run_worker_no_gc(plain(b), [job_line(job("x1", "echo never"))])?
+        assert markers(run_worker(b, [attach_line("x1", 0, [], 0)])?).contains(Marker.Gone)
+    }
+}
+
+test "attach says gone when nothing is left" {
+    provide { std.sys.Host } {
+        let b = tmp()?
+        let out = run_worker(b, [attach_line("n0", 0, [], 0)])?
+        assert markers(out).slice(0, 4) == [Marker.Ready, .Start, .Gone, .Exit(0)]
+        // A job an older worker started (a pidfile, no output file) is gone too.
+        std.sys.Fs.make_dir_all("$b/run")?
+        write("$b/run/o1.pid", "1\n")?
+        assert markers(run_worker(b, [attach_line("o1", 0, [], 0)])?).contains(Marker.Gone)
+    }
+}
+
+test "background processes die with the job" {
+    provide { std.sys.Host } {
+        let b = tmp()?
+        let t = std.sys.Clock.now()
+        let out = run_worker(b, [job_line(job("bg", "(sleep 20; echo late) & echo first")), job_line(job("next", "echo second"))])?
+        // It didn't wait for the straggler.
+        assert secs_since(t) < 10.0
+        assert out.contains("first") && out.contains("second")
+        assert !out.contains("late")
+        assert exit_codes(out) == [0, 0]
+    }
+}
+
+test "pending cancel skips command" {
+    provide { std.sys.Host } {
+        let b = tmp()?
+        assert run_bash(cancel_script(.Linux, b, "c1", true))?.contains("lb-cancel nothing running")
+        let out = run_worker(b, [job_line(job("c1", "echo ran"))])?
+        assert !out.contains("ran")
+        assert exit_codes(out) == [143]
+        assert !exists("$b/run/c1.cancel")
+        // Cleanup mode leaves no flag behind.
+        let _ = run_bash(cancel_script(.Linux, b, "c2", false))?
+        assert !exists("$b/run/c2.cancel")
+    }
+}
+
+/// Cancels job `k1` `ms` after its pidfile shows up; what the script printed.
+fn cancel_k1(b: str, ms: i64) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    assert !dir_wait("$b/run/k1.pid").is_empty()
+    nap(ms)
+    run_bash(cancel_script(.Linux, b, "k1", true))?
+}
+
+test "cancel kills process group" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = tmp()?
+        let lines: Vec<str> = [job_line(job("k1", "sleep 30 & sleep 30; echo survived")), job_line(job("k2", "echo after"))]
+        let t = std.sys.Clock.now()
+        let (cancelled, out) = all { cancel_k1(b, 0)?, run_worker(b, lines)? }
+        assert cancelled.contains("lb-cancel signalled")
+        assert secs_since(t) < 15.0
+        assert !out.contains("survived")
+        // The worker itself survives a cancelled job.
+        assert out.contains("after")
+        assert exit_codes(out) == [143, 0]
+        assert entries("$b/work") == 0
+    }
+}
+
+/// Prints the job's niceness, a child's, and whether the job process is in the process group of the
+/// pid in the pidfile (cancel kills that process group).
+const PRIO_CMD: str = r#"echo "nice=$(nice) child=$(sh -c nice) io=$(ionice -p $BASHPID 2>&1)"; read -r p < "$PIDFILE"; [ "$(ps -o pgid= -p $BASHPID | tr -d ' ')" = "$p" ] && echo own-group; exit 7"#
+
+fn prio_job(base: str, id: str, os: lb.config.Os, low: bool) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let line = job_line(JobLine { env: [("PIDFILE", "$base/run/$id.pid")], ..job(id, PRIO_CMD) })
+    run_worker_full(worker(os, low, base), [line])?
+}
+
+fn nice_of(out: str, key: str) -> i64 fails { std.Malformed, std.Overflow } {
+    std.num.parse_i64(out.split("$key=")[1].split_whitespace()[0])?
+}
+
+test "jobs run at low priority" {
+    provide { std.sys.Host } {
+        let base_nice = std.num.parse_i64(must(["nice"])?)?
+        let want = std.num.max(NICE.to_i64(), base_nice)
+        let b = tmp()?
+        // Windows (Git Bash) execs `nice bash -c`; the same script runs here.
+        for os in [lb.config.Os.Linux, lb.config.Os.Windows] {
+            let out = prio_job(b, "p1", os, true)?
+            assert nice_of(out, "nice")? >= want
+            assert nice_of(out, "child")? >= want
+            assert out.contains("own-group")
+            assert exit_codes(out) == [7]
+        }
+        let out = prio_job(b, "p2", .Linux, true)?
+        if (try pipe(["ionice", "-p", "1"], "")).is_ok() { assert out.contains("io=best-effort: prio 7") }
+        // Turned off, jobs keep the worker's priority.
+        for os in [lb.config.Os.Linux, lb.config.Os.Windows] {
+            let out2 = prio_job(b, "p3", os, false)?
+            assert nice_of(out2, "nice")? == base_nice
+            assert out2.contains("own-group")
+            assert exit_codes(out2) == [7]
+        }
+    }
+}
+
+test "cancel kills low priority children" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // The Windows-style exec path, cancelled with the Linux kill.
+        let b = tmp()?
+        let script = worker_script(worker(.Windows, true, b)).replace(kill_fn(.Windows), kill_fn(.Linux))
+        // Exits 0 when killed, like a taskkilled tree on Windows can: the cancel still reports 143.
+        script.push(job_line(job("k1", "trap 'exit 0' TERM; sleep 30 & sleep 30; echo survived")))
+        script.push(job_line(job("k2", "echo after")))
+        let t = std.sys.Clock.now()
+        let (cancelled, out) = all { cancel_k1(b, 200)?, run_bash(script)? }
+        assert cancelled.contains("lb-cancel signalled")
+        assert secs_since(t) < 15.0
+        assert !out.contains("survived") && out.contains("after")
+        assert exit_codes(out) == [143, 0]
+    }
+}
+
+test "cancel ignores a pidfile from before the last boot" {
+    provide { std.sys.Host } {
+        let b = tmp()?
+        let sleep = "sleep 44.${std.sys.Process.pid()}"
+        let pidfile = "$b/run/old.pid"
+        std.sys.Fs.make_dir_all("$b/run")?
+        assert run_bash("set -m; $sleep </dev/null >/dev/null 2>&1 & echo $$! > $pidfile; touch -d @1000 $pidfile")?.is_empty()
+        assert run_bash(cancel_script(.Linux, b, "old", false))?.contains("lb-cancel nothing running")
+        // It didn't kill a process from a stale pidfile.
+        assert alive(sleep)?
+        // The same pidfile written since boot is trusted.
+        let _ = run_bash("touch $pidfile")?
+        assert run_bash(cancel_script(.Linux, b, "old", false))?.contains("lb-cancel signalled")
+        assert !alive(sleep)?
+    }
+}
+
+test "discard kills the attempt and removes its files" {
+    provide { std.sys.Host } {
+        let b = tmp()?
+        let run = "$b/run"
+        // An attempt still running, as a daemon that gave up on it left it.
+        let sleep = "sleep 46.${std.sys.Process.pid()}"
+        let work = "$b/work/w9.1"
+        std.sys.Fs.make_dir_all(run)?
+        std.sys.Fs.make_dir_all("$work/sub")?
+        assert run_bash("set -m; $sleep </dev/null >/dev/null 2>&1 & printf '%s\\n\\n%s\\n%s\\n' $$! $work $work > $run/d1.pid; echo hi > $run/d1.out.0; echo hi > $run/d1.out.1; : > $run/d1.out.pid")?.is_empty()
+        // Another job's files stay.
+        write("$run/other.out", "x")?
+        assert alive(sleep)?
+        let out = run_bash(discard_script(.Linux, b, "d1"))?
+        assert out.contains("lb-cancel signalled")
+        assert out.contains("lb-discard-done")
+        assert !alive(sleep)?
+        assert names(run) == ["other.out"]
+        assert !exists(work)
+
+        // An attempt that ended meanwhile: nothing to kill, files still go.
+        assert exit_codes(run_worker_no_gc(plain(b), [job_line(job("d2", "exit 4"))])?) == [4]
+        let work2 = text_at("$run/d2.pid")?.lines()[2].clone()
+        assert std.sys.Fs.stat(work2)?.kind == .Dir
+        let out2 = run_bash(discard_script(.Linux, b, "d2"))?
+        assert out2.contains("lb-cancel nothing running")
+        assert out2.contains("lb-discard-done")
+        assert !exists("$run/d2.rc") && !exists("$run/d2.out.0")
+        assert !exists("$run/d2.pid") && !exists(work2)
+        // Nothing of it at all: still fine.
+        assert run_bash(discard_script(.Linux, b, "d3"))?.contains("lb-discard-done")
+    }
+}
+
+/// The repository snapshot.rs's tests use: committed, changed, staged, untracked and ignored files.
+fn repo(dir: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/sub")?
+    let _ = git(["-C", dir.clone(), "init", "-q"])?
+    write("$dir/.gitignore", "ignored.txt\n")?
+    write("$dir/tracked.txt", "committed\n")?
+    write("$dir/sub/staged.txt", "staged\n")?
+    let _ = git(["-C", dir.clone(), "add", ".gitignore", "tracked.txt"])?
+    let _ = git(["-C", dir.clone(), "commit", "-qm", "one"])?
+    let _ = git(["-C", dir.clone(), "add", "sub/staged.txt"])?
+    write("$dir/tracked.txt", "changed\n")?
+    write("$dir/untracked.txt", "new\n")?
+    write("$dir/ignored.txt", "secret\n")?
+}
+
+test "checks out a snapshot sent on request and caches it" {
+    provide { std.sys.Host } {
+        let dir = tmp()?
+        repo("$dir/src")?
+        let snap = lb.snapshot.take("$dir/src")?
+        let b = "$dir/lb"
+        let data = "${data_len(snap.pack.len())}\n${data_lines(snap.pack)}"
+        assert data_lines(snap.pack).len() == data_len(snap.pack.len())
+        let base = JobLine { snapshot: .Some(snap.commit.clone()), ..job("s1", "pwd; cat tracked.txt; ls; git log --format=%s") }
+        // Asked for (the data is already waiting on stdin), then cached, then pushed without asking
+        // although cached, then from a subdirectory.
+        let out = run_worker(b, [
+            job_line(base),
+            data.clone(),
+            job_line(JobLine { job_id: "s2", ..base.clone() }),
+            job_line(JobLine { job_id: "s3", push: true, ..base.clone() }),
+            data.clone(),
+            job_line(JobLine { job_id: "s4", cwd: .Some("sub"), ..base.clone() }),
+        ])?
+        let needs_seen: u64 = 0
+        for m in markers(out) { if m is .Need(_) { needs_seen += 1 } }
+        assert needs_seen == 1
+        assert out.contains("${mk("NEED ${snap.commit}")}\n")
+        assert exit_codes(out) == [0, 0, 0, 0]
+        assert out.count("changed\n") == 3
+        assert out.count("untracked.txt") == 3
+        assert !out.contains("ignored.txt")
+        assert out.contains("staged.txt\n")
+        assert out.contains("/src/sub\n")
+        assert out.contains("lb snapshot of ")
+        assert entries("$b/cache/here") == 1
+        assert entries("$b/work") == 0
+    }
+}
+
+/// 64 KiB that don't compress, from the xorshift state `x`.
+@overflow(wrap)
+fn noise(mut x: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(65536)
+    for _ in 0..65536 {
+        x ^= x << 13
+        x ^= x >> 7
+        x ^= x << 17
+        v.push(x.to_u8())
+    }
+    v
+}
+
+test "cached snapshots stay under the cap" {
+    provide { std.sys.Host } {
+        let dir = tmp()?
+        let src = "$dir/src"
+        repo(src)?
+        let b = "$dir/lb"
+        let store = "$b/cache/here/store.git"
+        std.sys.Fs.make_dir_all("$store/refs/lb")?
+        let _ = must(["git", "-C", store.clone(), "init", "-q", "--bare"])?
+        // Five snapshots, each with 64 KiB of its own that doesn't compress.
+        let ids: Vec<str> = []
+        let x: u64 = 88172645463325252
+        for _ in 0..5 {
+            write("$src/noise.bin", noise(mut x))?
+            let snap = lb.snapshot.take(src)?
+            let (_, end) = pipe(["git", "-C", store.clone(), "index-pack", "--stdin"], snap.pack)?
+            assert end == std.sys.Exit.Code(0)
+            ids.push(snap.commit.clone())
+        }
+        // Last used 3 days ago (expired), 3 h ago, 2 h ago but checked out in a work dir, 30
+        // minutes ago, and one an older worker's `git gc` moved to packed-refs.
+        let ago = ["3 days ago", "3 hours ago", "2 hours ago", "30 minutes ago"]
+        for i in 0..4 {
+            write("$store/refs/lb/${ids[i]}", "${ids[i]}\n")?
+            touch("$store/refs/lb/${ids[i]}", ago[i])?
+        }
+        write("$store/packed-refs", "${ids[4]} refs/lb/${ids[4]}\n")?
+        std.sys.Fs.make_dir_all("$b/work/w0.1/src/.git")?
+        write("$b/work/w0.1/src/.git/HEAD", "${ids[2]}\n")?
+        let script = worker_script(WorkerScript { snapshot_max_kb: 1, ..worker(.Linux, true, b) })
+        script.push(gc_line())
+        assert run_bash(script)?.contains(mk("READY"))
+        // The cleanup runs in the background.
+        let t = std.sys.Clock.now()
+        while (has(store, ids[1])? || exists("$store/refs/lb/${ids[1]}")) && secs_since(t) < 30.0 { nap(100) }
+        while exists("$store.lock") && secs_since(t) < 30.0 { nap(100) }
+        let refs: Vec<bool> = []
+        for id in ids { refs.push(exists("$store/refs/lb/$id")) }
+        assert refs == [false, false, true, true, false]
+        assert !exists("$store/packed-refs")
+        let objs: Vec<bool> = []
+        for id in ids { objs.push(has(store, id)?) }
+        assert objs == [false, false, true, true, false]
+    }
+}
+
+/// Whether `store` has the commit `id`.
+fn has(store: str, id: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.Command { args: ["-C", store.clone(), "cat-file", "-e", "$id^{commit}"], ..std.sys.command("git") }
+    std.sys.Process.run_status(cmd)?.status == std.sys.Exit.Code(0)
+}
+
+test "missing or damaged snapshot fails setup" {
+    provide { std.sys.Host } {
+        let b = tmp()?
+        let j = JobLine { snapshot: .Some("0123456789abcdef0123456789abcdef01234567"), ..job("m", "echo ran") }
+        let junk = std.bytes.of_str("PACK not really")
+        let out = run_worker(b, [
+            job_line(j),
+            "0\n",
+            job_line(JobLine { push: true, ..j.clone() }),
+            "${data_len(junk.len())}\n${data_lines(junk)}",
+            job_line(job("after", "echo next")),
+        ])?
+        assert out.contains("the daemon has no data for snapshot")
+        assert out.contains("could not be unpacked")
+        assert !out.contains("ran")
+        assert exit_codes(out) == [SETUP_FAILED, SETUP_FAILED, 0]
+        assert entries("$b/cache/here") == 0
+    }
+}
+
+/// The `--out` archive a worker printed, decoded (decompressed if gzipped), and tar's exit code.
+fn out_tar(out: str) -> Option<(Vec<u8>, i32)> fails { std.Malformed, std.compress.gzip.Error } {
+    let raw = std.bytes.Bytes.new()
+    let gz = false
+    for m in markers(out) {
+        match m {
+            .OutBegin => gz = false,
+            .OutBeginGz => gz = true,
+            .Data(d) => raw.push_bytes(std.enc.base64_decode_vec(d, .Standard)?),
+            .OutEnd(rc) => {
+                let bytes = std.bytes.Bytes.into_vec(move raw)
+                return .Some((if gz { std.compress.gzip.decompress(bytes, 1 << 28)? } else { bytes }, rc))
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+test "sends out files back after the command" {
+    provide { std.sys.Host } {
+        let b = tmp()?
+        let cmd = "head -c 100000 /dev/urandom > f1.bin; echo two > 'f 2.bin'; mkdir -p res/a/b dir; echo deep > res/a/b/x.txt; echo d > dir/y; echo skip > other.bin; exit 3"
+        let j = JobLine { out: ["f*.bin", "res/**/*.txt", "f1.bin", "missing.*", "dir"], out_max: 1 << 20, ..job("o1", cmd) }
+        let out = run_worker(b, [job_line(j), job_line(JobLine { job_id: "o2", out_max: 1000, ..j.clone() })])?
+        // The job's own exit code survives; the files come back as a tar.
+        assert exit_codes(out) == [3, 3]
+        assert out.contains("loadbearer: --out missing.* matched nothing")
+        let got = out_tar(out)?
+        assert got is .Some(_)
+        let .Some(a) = got else { return }
+        assert a.1 == 0
+        let dst = tmp()?
+        let x = lb.outfiles.extract(a.0, dst)?
+        let files = x.files.clone()
+        files.sort()
+        assert files == ["dir/y", "f 2.bin", "f1.bin", "res/a/b/x.txt"]
+        assert std.sys.Fs.stat("$dst/f1.bin")?.len == 100000
+        // Over the limit: nothing is sent, and the log says why.
+        assert out.contains("over the limit of 1000; nothing copied")
+        let begins: u64 = 0
+        for m in markers(out) { if m is .OutBegin | .OutBeginGz { begins += 1 } }
+        assert begins == 1
+        assert entries("$b/work") == 0
+        assert entries("$b/run") == 0
+    }
+}
+
+test "checks out repo rev from mirror cache" {
+    provide { std.sys.Host } {
+        let dir = tmp()?
+        let r = "$dir/origin"
+        let _ = git(["init", "-q", r.clone()])?
+        write("$r/f", "one")?
+        let _ = git(["-C", r.clone(), "add", "f"])?
+        let _ = git(["-C", r.clone(), "commit", "-qm", "one"])?
+        let first = git(["-C", r.clone(), "rev-parse", "HEAD"])?
+        let _ = git(["-C", r.clone(), "checkout", "-qb", "feature"])?
+        write("$r/f", "two")?
+        let _ = git(["-C", r.clone(), "commit", "-qam", "two"])?
+        let _ = git(["-C", r.clone(), "checkout", "-q", "main"])?
+        let b = "$dir/lb"
+        let j = JobLine { repo: .Some(r.clone()), ..job("r1", "cat f; echo") }
+        // One worker checks out four revisions in a row.
+        let out = run_worker(b, [
+            job_line(j),
+            job_line(JobLine { rev: .Some("feature"), ..j.clone() }),
+            job_line(JobLine { rev: .Some(first), ..j.clone() }),
+            job_line(JobLine { rev: .Some("nope"), ..j.clone() }),
+        ])?
+        assert text_lines(out).slice(0, 3) == ["one", "two", "one"]
+        assert out.contains("loadbearer: revision nope not found")
+        assert exit_codes(out) == [0, 0, 0, SETUP_FAILED]
+        assert names("$b/cache").filter({ n => !n.starts_with(".") }).len() == 1
+        assert entries("$b/work") == 0
+        // Repo jobs share one LB_CACHE per repo.
+        let out2 = run_worker(b, [job_line(JobLine { repo: .Some(r.clone()), ..job("r2", r#"echo "$LB_CACHE""#) })])?
+        assert out2.contains("$b/jobcache/${repo_key(r)}\n")
+    }
+}
+
+fn keyed(id: str, key: Option<str>) -> str {
+    let count = r#"n=$(cat "$LB_CACHE/n" 2>/dev/null || echo 0); echo $((n+1)) > "$LB_CACHE/n"; echo "$LB_CACHE n=$n""#
+    job_line(JobLine { cache_key: key.clone(), ..job(id, count) })
+}
+
+test "job cache is kept between jobs per scope" {
+    provide { std.sys.Host } {
+        let b = tmp()?
+        let text = text_lines(run_worker(b, [keyed("a", .None), keyed("b", .None), keyed("c", .Some("deps"))])?)
+        for l in text_lines(run_worker(b, [keyed("d", .None), keyed("e", .Some("deps"))])?) { text.push(l.clone()) }
+        let jc = "$b/jobcache"
+        assert text == ["$jc/default n=0", "$jc/default n=1", "$jc/deps n=0", "$jc/default n=2", "$jc/deps n=1"]
+        // Recency stamps, and the worker's busy file is gone when it exits.
+        assert exists("$jc/.used/default") && exists("$jc/.used/deps")
+        assert entries("$jc/.busy") == 0
+        assert entries("$b/work") == 0
+    }
+}
+
+test "job cache evicts least recently used scopes" {
+    provide { std.sys.Host } {
+        let b = tmp()?
+        let jc = "$b/jobcache"
+        let mb = Vec.filled<u8>(1 << 20, 7)
+        std.sys.Fs.make_dir_all("$jc/.used")?
+        std.sys.Fs.make_dir_all("$jc/.busy")?
+        // 2 MiB each; stamps from oldest to newest: busy, old2, old1, fresh.
+        let scopes: [(str, str); 4] = [("busy", "4 hours ago"), ("old2", "3 hours ago"), ("old1", "2 hours ago"), ("fresh", "now")]
+        for s in scopes {
+            std.sys.Fs.make_dir_all("$jc/${s.0}")?
+            write("$jc/${s.0}/a", mb)?
+            write("$jc/${s.0}/b", mb)?
+            write("$jc/.used/${s.0}", "x")?
+            touch("$jc/.used/${s.0}", s.1)?
+        }
+        // A live worker (this test process) uses "busy"; a dead one used "old1".
+        write("$jc/.busy/live", "busy ${std.sys.Process.pid()}\n")?
+        write("$jc/.busy/dead", "old1 999999999\n")?
+        write("$jc/.used/gone", "x")?
+        // Cap 3 MiB: old2 and old1 go; busy is in use and fresh was just used. Only a worker that
+        // ran a job checks.
+        let w = WorkerScript { cache_max_kb: 3 * 1024, ..worker(.Linux, true, b) }
+        let _ = run_worker_full(w, [gc_line()])?
+        assert !exists("$jc/.evicted")
+        let _ = run_worker_full(w, [job_line(job("j1", "true")), gc_line()])?
+        for _ in 0..200 {
+            if exists("$jc/.evicted") && !exists("$jc/.lock") && !exists("$jc/old1") { break }
+            nap(50)
+        }
+        assert names(jc) == [".busy", ".evicted", ".used", "busy", "default", "fresh"]
+        assert exists("$jc/.busy/live") && !exists("$jc/.busy/dead")
+        assert !exists("$jc/.used/gone") && !exists("$jc/.used/old1")
+        // The next check waits CACHE_GC_EVERY seconds, however full it is.
+        touch("$jc/.used/fresh", "1 hour ago")?
+        let _ = run_worker_full(WorkerScript { cache_max_kb: 0, ..worker(.Linux, true, b) }, [job_line(job("j2", "true")), gc_line()])?
+        nap(500)
+        assert exists("$jc/fresh")
+    }
+}
+
+test "prunes mirrors nobody used for days" {
+    provide { std.sys.Host } {
+        let dir = tmp()?
+        let r = "$dir/origin"
+        let _ = git(["init", "-q", r.clone()])?
+        let _ = git(["-C", r.clone(), "commit", "-q", "--allow-empty", "-m", "one"])?
+        let b = "$dir/lb"
+        let cache = "$b/cache"
+        let w = plain(b)
+        // A job makes a mirror and marks it used.
+        let out = run_worker_no_gc(w, [job_line(JobLine { repo: .Some(r.clone()), ..job("r1", "git log --format=%s") })])?
+        assert out.contains("one")
+        let mirror = names(cache).filter({ n => n.ends_with(".git") })[0].clone()
+        assert exists("$cache/$mirror/lb-used")
+        // Mirrors: unused for 20 days, the same but locked by a clone, from before lb marked them,
+        // and a clone left half done.
+        for m in ["old.git", "busy.git", "legacy.git", "half.git.tmp"] { std.sys.Fs.make_dir_all("$cache/$m")? }
+        for m in ["old.git", "busy.git"] {
+            write("$cache/$m/lb-used", "")?
+            touch("$cache/$m/lb-used", "20 days ago")?
+        }
+        touch("$cache/half.git.tmp", "20 days ago")?
+        std.sys.Fs.create_dir("$cache/busy.git.lock")?
+        // Pruning off: nothing goes.
+        let _ = run_worker_no_gc(WorkerScript { prune_mirrors_days: 0, ..plain(b) }, [gc_line()])?
+        assert exists("$cache/old.git")
+        let _ = run_worker_no_gc(w, [gc_line()])?
+        // The unused mirror and the stale clone are pruned, the lock is released.
+        assert !exists("$cache/old.git")
+        assert !exists("$cache/half.git.tmp")
+        assert !exists("$cache/old.git.lock")
+        // The locked mirror stays, the unmarked one is marked and stays, and so does the fresh one.
+        assert exists("$cache/busy.git")
+        assert exists("$cache/legacy.git/lb-used")
+        assert exists("$cache/$mirror/lb-used")
+        // At most one pass an hour.
+        touch("$cache/$mirror/lb-used", "20 days ago")?
+        let _ = run_worker_no_gc(w, [gc_line()])?
+        assert exists("$cache/$mirror/lb-used")
+        std.sys.Fs.remove("$cache/.lb-pruned")?
+        let _ = run_worker_no_gc(w, [gc_line()])?
+        assert !exists("$cache/$mirror")
+    }
+}
+
+/// Reads the worker's output (a FIFO) until it says it started the job.
+fn wait_for_start(fd: std.os.Fd) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let t = std.sys.Clock.now()
+    let out = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(out).contains(mk("START")) {
+        // The worker never started the job.
+        assert secs_since(t) < 30.0
+        let _ = std.sys.Fs.read_some(fd, mut out) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => 0,
+            _ => ?,
+        }
+        nap(10)
+    }
+}
+
+/// Hold `lock`, start a worker on `line`, let go of it once it has started the job, then free the
+/// lock. Returns how it ended. The worker writes to a FIFO so that its output can be closed while
+/// we still wait for it.
+fn let_go_while_locked(b: str, line: str, lock: str) -> std.sys.Exit needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(lock)?
+    let fifo = "${tmp()?}/out"
+    let _ = must(["mkfifo", fifo.clone()])?
+    let fd = std.sys.Fs.open(fifo, .ReadNonBlock)?
+    let opts = std.sys.SpawnOptions { stdout: .File { path: fifo }, stderr: .Inherit, own_group: false, ..std.sys.SpawnOptions.piped() }
+    let spawned = try std.sys.spawn_io(std.sys.Command { args: ["-s"], ..std.sys.command("bash") }, opts)
+    match move spawned {
+        .Err(e) => {
+            std.sys.close_quiet(move fd)
+            fail e
+        }
+        .Ok(c) => {
+            let wrote = try c.write_all("${worker_script(plain(b))}$line")
+            let started = try wait_for_start(fd)
+            c.close_stdin()
+            std.sys.close_quiet(move fd)
+            std.sys.Fs.remove(lock) ?? ()
+            let end = try c.wait_within(30_000_000_000)
+            c.abort()
+            assert wrote.is_ok() && started.is_ok() && !exists(lock)
+            // `Unknown`: the worker never exited.
+            if end is .Ok(.Some(x)) { x } else { .Unknown }
+        }
+    }
+}
+
+/// A worker the daemon lets go of during a job's setup (stdin and its output closed, as a stopping
+/// daemon does) finishes the step it is in, frees its lock and exits before the command runs. A
+/// clone ends up in the host's cache for the rerun; a snapshot it was about to ask for leaves no
+/// lock behind (which would hold up the next job 15 minutes).
+test "a worker let go in setup frees its lock and runs nothing" {
+    provide { std.sys.Host } {
+        let dir = tmp()?
+        let r = "$dir/origin"
+        let _ = git(["init", "-q", r.clone()])?
+        write("$r/f", "one")?
+        let _ = git(["-C", r.clone(), "add", "f"])?
+        let _ = git(["-C", r.clone(), "commit", "-qm", "one"])?
+        let b = "$dir/lb"
+        let j = job("r1", "touch '$dir/ran'")
+        let mirror = "$b/cache/${repo_key(r)}.git"
+        let end = let_go_while_locked(b, job_line(JobLine { repo: .Some(r.clone()), ..j.clone() }), "$mirror.lock")?
+        assert end == std.sys.Exit.Code(141)
+        // The clone was kept, and the command didn't run.
+        assert exists("$mirror/HEAD")
+        assert !exists("$mirror.lock")
+        assert !exists("$dir/ran")
+
+        let store_lock = "$b/cache/here/store.git.lock"
+        let snap = "0123456789abcdef0123456789abcdef01234567"
+        let end2 = let_go_while_locked(b, job_line(JobLine { job_id: "s1", snapshot: .Some(snap), ..j.clone() }), store_lock)?
+        assert end2 == std.sys.Exit.Code(141)
+        assert !exists(store_lock)
+        assert !exists("$dir/ran")
+    }
+}

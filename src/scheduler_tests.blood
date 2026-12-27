@@ -1,0 +1,446 @@
+namespace lb.scheduler
+
+const G: u64 = 1024
+
+/// An online, probed Linux host with `slots` slots and nothing on it.
+fn h(name: str, slots: u32) -> HostView {
+    HostView {
+        name: name.clone(), schedulable: true, probed: true, slots, reserve: 0, used: 0, external: 0,
+        tags: ["linux"], gpus: [], mem_total_mb: 0, mem_free_mb: 0, opt_in: .None, overloaded: false,
+        fallback: false,
+    }
+}
+
+fn nvidia(mb: u64) -> GpuView { GpuView.idle(lb.api.GpuVendor.Nvidia, mb) }
+fn amd(mb: u64) -> GpuView { GpuView.idle(lb.api.GpuVendor.Amd, mb) }
+
+/// `n` free GPUs with `mb` of memory each.
+fn gpus(n: u64, mb: u64) -> Vec<GpuView> { Vec.filled(n, nvidia(mb)) }
+
+/// Place `n` jobs one after another (none finish) and count per host.
+fn place(mut hs: Vec<HostView>, n: u64, d: Demand) -> Vec<u32> {
+    let counts: Vec<u32> = Vec.filled(hs.len(), 0)
+    for _ in 0..n {
+        let i = pick(hs, d) ?? std.u64.MAX // no room: the index below traps
+        hs[i].used += std.num.max(d.cpus, 1)
+        hs[i].mem_free_mb -= d.mem_mb
+        assert take_gpus(mut hs[i].gpus, d) is .Some(_)
+        counts[i] += 1
+    }
+    counts
+}
+
+fn one() -> Demand { Demand { cpus: 1 } }
+fn whole(n: u32) -> Demand { Demand { cpus: 1, gpus: n } }
+fn shared(share: u32, gpu_mem_mb: u64) -> Demand { Demand { cpus: 1, gpu_share: .Some(share), gpu_mem_mb } }
+fn mem(mb: u64) -> Demand { Demand { cpus: 1, mem_mb: mb } }
+
+test "fills my machines exactly to capacity" {
+    let hs: Vec<HostView> = [h("server", 8), h("pc", 16), h("laptop", 22)]
+    hs[0].reserve = 1
+    assert place(mut hs, 45, one()) == [7, 16, 22]
+    // All full: the job waits.
+    assert pick(hs, one()) is .None
+}
+
+test "partial load is proportional" {
+    let hs: Vec<HostView> = [h("a", 7), h("b", 16), h("c", 22)]
+    for n in [5u64, 9, 15, 30] {
+        for x in mut hs { x.used = 0 }
+        let counts = place(mut hs, n, one())
+        for i in 0..hs.len() {
+            let ideal = n.to_f64() * hs[i].slots.to_f64() / 45.0
+            assert std.num.max(counts[i].to_f64() - ideal, ideal - counts[i].to_f64()) <= 1.0
+        }
+    }
+}
+
+test "two to one split" {
+    let hs: Vec<HostView> = [h("big", 2), h("small", 1)]
+    assert place(mut hs, 3, one()) == [2, 1]
+}
+
+test "skips offline and busy hosts" {
+    let hs: Vec<HostView> = [h("off", 32), h("busy", 16), h("ok", 4)]
+    hs[0].schedulable = false
+    hs[1].external = 16
+    assert place(mut hs, 4, one()) == [0, 0, 4]
+    assert pick(hs, one()) is .None
+}
+
+test "external load shifts work away" {
+    let hs: Vec<HostView> = [h("a", 8), h("b", 8)]
+    hs[0].external = 6
+    assert place(mut hs, 8, one()) == [1, 7]
+}
+
+test "respects requires tags and cpus" {
+    let hs: Vec<HostView> = [h("lin", 8), h("win", 8)]
+    hs[1].tags = ["windows", "gpu"]
+    let d = Demand { cpus: 2, require: ["windows"] }
+    assert place(mut hs, 4, d) == [0, 4]
+    assert pick(hs, d) is .None
+    assert !placeable(hs, Demand { cpus: 9 })
+    assert !placeable(hs, Demand { cpus: 1, require: ["mac"] })
+}
+
+test "avoids failed host unless it is the only one" {
+    let hs: Vec<HostView> = [h("broken", 8), h("ok", 1)]
+    let d = Demand { cpus: 1, avoid: ["broken"] }
+    assert pick(hs, d) == .Some(1)
+    let hs2: Vec<HostView> = [h("broken", 8), h("ok", 1)]
+    hs2[1].used = 1
+    // Wait for ok to free up.
+    assert pick(hs2, d) is .None
+    assert pick([h("broken", 8)], d) == .Some(0)
+}
+
+test "gpu jobs take whole free gpus" {
+    let hs: Vec<HostView> = [h("cpu-only", 32), h("pc", 16), h("colab", 2)]
+    hs[1].gpus = gpus(1, 8192)
+    hs[2].gpus = gpus(1, 15360)
+    let d = whole(1)
+    // One job per free GPU, never on the host without one.
+    assert place(mut hs, 2, d) == [0, 1, 1]
+    // Both GPUs held: wait.
+    assert pick(hs, d) is .None
+    assert placeable(hs, d)
+    // CPU jobs still go anywhere.
+    assert pick(hs, one()) is .Some(_)
+    // No host has 2 GPUs.
+    assert !placeable(hs, whole(2))
+}
+
+test "vendor tags pick that vendor's gpus and jobs never mix them" {
+    // A mixed box: one NVIDIA and two AMD GPUs; tags as the daemon sets them.
+    let hs: Vec<HostView> = [h("mixed", 16), h("green", 16)]
+    hs[0].tags = ["linux", "gpu", "nvidia", "amd"]
+    hs[0].gpus = [nvidia(8 * G), amd(16 * G), amd(16 * G)]
+    hs[1].tags = ["linux", "gpu", "nvidia"]
+    hs[1].gpus = [nvidia(24 * G)]
+    let of_amd = Demand { require: ["amd"], ..whole(1) }
+    let two_amd = Demand { gpus: 2, ..of_amd.clone() }
+    // Two AMD GPUs for one job: only the mixed box, and its AMD pair.
+    let v = hs.clone()
+    assert pick(v, two_amd) == .Some(0)
+    assert take_gpus(mut v[0].gpus, two_amd) == .Some([1, 2])
+    // Both AMD GPUs taken.
+    assert pick(v, of_amd) is .None
+    // Three GPUs exist there, but not three of one vendor.
+    assert !placeable(hs, whole(3))
+    assert unplaceable_reason(hs, whole(3)) == "no host has 3 GPU(s) (the most is 2 on mixed)"
+    // Without a vendor tag the first vendor with enough free GPUs serves it.
+    let g = hs[0].gpus.clone()
+    assert take_gpus(mut g, whole(1)) == .Some([0])
+    assert take_gpus(mut g, whole(2)) == .Some([1, 2])
+    assert take_gpus(mut g, whole(1)) is .None
+    // How many jobs fit, as `shard --auto` counts them.
+    assert gpu_jobs_fit(hs[0].gpus, whole(1)) == 3
+    assert gpu_jobs_fit(hs[0].gpus, whole(2)) == 1
+    assert gpu_jobs_fit(hs[0].gpus, of_amd) == 2
+    assert gpu_jobs_fit(hs[0].gpus, Demand { gpus: 0, ..of_amd.clone() }) == std.u32.MAX
+    // A vendor no host has.
+    hs[0].tags = ["linux", "gpu", "nvidia"]
+    hs[0].gpus.truncate(1)
+    assert unplaceable_reason(hs, of_amd) == "no configured host has tags [\"amd\"]"
+    // A host tagged amd by hand whose GPUs no probe identified: they count.
+    hs[1].tags.push("amd")
+    hs[1].gpus = [GpuView.idle(lb.api.GpuVendor.Unknown, 0)]
+    assert pick(hs, of_amd) == .Some(1)
+}
+
+test "vendor and gpu mem together name the biggest of that vendor" {
+    let hs: Vec<HostView> = [h("box", 8)]
+    hs[0].tags = ["linux", "nvidia", "amd"]
+    hs[0].gpus = [nvidia(24 * G), amd(16 * G)]
+    let d = Demand { gpu_mem_mb: 20 * G, require: ["amd"], ..whole(1) }
+    // The 24G GPU is NVIDIA.
+    assert !placeable(hs, d)
+    assert unplaceable_reason(hs, d) == "no host with tags [\"amd\"] has 1 amd GPU(s) with 20G of memory each (the biggest GPU is 16G on box)"
+}
+
+test "shared jobs pack onto one gpu and leave the others idle" {
+    let hs: Vec<HostView> = [h("pc", 16)]
+    hs[0].gpus = gpus(2, 8 * G)
+    // Two half-GPU jobs share GPU 0; GPU 1 stays idle for a whole-GPU job.
+    let g = hs[0].gpus.clone()
+    assert take_gpus(mut g, shared(500, 0)) == .Some([0])
+    assert take_gpus(mut g, shared(500, 0)) == .Some([0])
+    assert g[0].share_used == 1000 && !g[0].free && g[1].free
+    assert take_gpus(mut g, whole(1)) == .Some([1])
+    // GPU 0 full, GPU 1 whole.
+    assert take_gpus(mut g, shared(1, 0)) is .None
+    // A whole-GPU job never lands next to a shared one.
+    let g = hs[0].gpus.clone()
+    assert take_gpus(mut g, shared(250, 0)) is .Some(_)
+    assert take_gpus(mut g, whole(1)) is .Some(_)
+    assert take_gpus(mut g, whole(1)) is .None
+    // Fills GPU 0.
+    assert take_gpus(mut g, shared(750, 0)) is .Some(_)
+    // Through pick(): it counts as room on the host.
+    hs[0].gpus = g
+    assert pick(hs, shared(1, 0)) is .None
+    assert placeable(hs, shared(1, 0))
+}
+
+test "gpu mem only jobs pack by free memory" {
+    let hs: Vec<HostView> = [h("pc", 16)]
+    // An 8G GPU on which other work already holds 1G.
+    let g = nvidia(8 * G)
+    g.mem_room_mb = gpu_mem_room(8 * G, G, 0, 0)
+    hs[0].gpus = [g]
+    let d = shared(0, 3 * G)
+    // 7G room: two 3G jobs.
+    assert gpu_jobs_fit(hs[0].gpus, d) == 2
+    assert place(mut hs, 2, d) == [2]
+    // 1G left.
+    assert pick(hs, d) is .None
+    assert pick(hs, shared(0, G)) is .Some(_)
+    // Fits once one ends.
+    assert placeable(hs, d)
+    // Bigger than the GPU: refused, with the biggest GPU named.
+    let huge = shared(500, 16 * G)
+    assert !placeable(hs, huge)
+    assert unplaceable_reason(hs, huge) == "no host has a GPU with 16G of memory (the biggest GPU is 8G on pc)"
+    assert unplaceable_reason([h("cpu", 4)], shared(500, 0)) == "no host has a GPU"
+    // A GPU of unknown size: memory can't be checked, shares still count.
+    let g: Vec<GpuView> = [GpuView.idle(lb.api.GpuVendor.Unknown, 0)]
+    assert take_gpus(mut g, shared(600, 99 * G)) == .Some([0])
+    assert take_gpus(mut g, shared(600, 0)) is .None
+    assert gpu_jobs_fit([GpuView.idle(lb.api.GpuVendor.Unknown, 0)], shared(0, G)) == 4096
+}
+
+test "gpu mem room takes the larger of probe and promises" {
+    // Probe saw 2G used, a job that started since was promised 3G.
+    assert gpu_mem_room(8 * G, 2 * G, 3 * G, 3 * G) == 3 * G
+    // Jobs promised 6G but use 1G so far: still count 6G.
+    assert gpu_mem_room(8 * G, G, 0, 6 * G) == 2 * G
+    // A game took 7G on top of our settled 1G job.
+    assert gpu_mem_room(8 * G, 8 * G, 0, G) == 0
+    assert gpu_mem_room(8 * G, 9 * G, 0, 0) == 0
+}
+
+test "a waiting whole gpu job drains a shared gpu" {
+    // Both GPUs have shared jobs; a whole-GPU job waits for one.
+    let hs: Vec<HostView> = [h("pc", 16)]
+    hs[0].gpus = gpus(2, 8 * G)
+    assert take_gpus(mut hs[0].gpus, shared(500, 0)) is .Some(_)
+    let g0 = hs[0].gpus[0]
+    hs[0].gpus[1] = GpuView { share_used: 250, ..g0 }
+    assert pick(hs, whole(1)) is .None
+    let v = hs.clone()
+    v[0].hold_back_gpus(1)
+    // The least-used GPU (1) is held back: new shared jobs go to GPU 0.
+    assert v[0].gpus[0].open && !v[0].gpus[1].open
+    let gg = v[0].gpus.clone()
+    assert take_gpus(mut gg, shared(500, 0)) == .Some([0])
+    // GPU 1 drains.
+    assert take_gpus(mut gg, shared(250, 0)) is .None
+    // An idle GPU is held back before a shared one, biggest first.
+    let hs: Vec<HostView> = [h("pc", 16)]
+    hs[0].gpus = [nvidia(8 * G), nvidia(8 * G)]
+    assert take_gpus(mut hs[0].gpus, shared(100, 0)) is .Some(_)
+    let v = hs.clone()
+    v[0].hold_back_gpus(1)
+    assert v[0].gpus[0].open && !v[0].gpus[1].open
+    assert v[0].gpus_free() == 0
+    v[0].hold_back_gpus(5)
+    for g in v[0].gpus { assert !g.open }
+}
+
+test "dedicated hosts only take jobs that ask for them" {
+    let hs: Vec<HostView> = [h("pc", 1), h("colab", 8)]
+    hs[1].tags = ["linux", "colab", "gpu"]
+    hs[1].opt_in = .Some(["colab"])
+    hs[1].gpus = gpus(1, 15360)
+    // Plain jobs fill pc and then wait rather than spend Colab credits.
+    assert place(mut hs, 1, one()) == [1, 0]
+    assert pick(hs, one()) is .None
+    // pc has no GPU, colab not asked for.
+    assert !placeable(hs, whole(1))
+    assert pick(hs, Demand { require: ["colab"], ..whole(1) }) == .Some(1)
+    // gpu is not one of its own tags.
+    assert !placeable(hs, Demand { require: ["gpu"], ..one() })
+}
+
+test "memory limits how many jobs a host takes" {
+    // pc: 8 free slots but 5.5G free; eight 2G jobs must not all go there.
+    let hs: Vec<HostView> = [h("pc", 8)]
+    hs[0].mem_total_mb = 16 * G
+    hs[0].mem_free_mb = 5 * G + G / 2
+    assert place(mut hs, 2, mem(2 * G)) == [2]
+    // 1.5G left: wait.
+    assert pick(hs, mem(2 * G)) is .None
+    // It fits once memory frees.
+    assert placeable(hs, mem(2 * G))
+    // Jobs that don't ask for memory still use the free slots.
+    assert place(mut hs, 6, one()) == [6]
+    // A smaller job still fits in what is left, once there are slots.
+    assert pick(hs, mem(G)) is .None
+    hs[0].used = 0
+    assert pick(hs, mem(G)) == .Some(0)
+}
+
+test "memory jobs go where the memory is" {
+    let hs: Vec<HostView> = [h("pc", 16), h("laptop", 22)]
+    hs[0].mem_total_mb = 16 * G
+    hs[0].mem_free_mb = 5 * G + G / 2
+    hs[1].mem_total_mb = 32 * G
+    hs[1].mem_free_mb = 17 * G
+    // Eight 2G jobs: pc can only hold two, the rest go to the laptop.
+    assert place(mut hs, 8, mem(2 * G)) == [2, 6]
+    // The laptop has 5G left.
+    assert pick(hs, mem(2 * G)) is .Some(_)
+}
+
+test "job bigger than any host is unplaceable" {
+    let hs: Vec<HostView> = [h("pc", 16), h("server", 8)]
+    hs[0].mem_total_mb = 16 * G
+    hs[1].mem_total_mb = 24 * G
+    let d = mem(64 * G)
+    assert !placeable(hs, d)
+    assert unplaceable_reason(hs, d) == "no host has 64G of RAM (the most is 24G on server)"
+    // A host whose total is unknown, or that hasn't been probed, might fit.
+    hs[0].mem_total_mb = 0
+    assert placeable(hs, d)
+    hs[0].mem_total_mb = 16 * G
+    hs[0].probed = false
+    assert placeable(hs, d)
+}
+
+test "gpu mem picks only big enough gpus" {
+    let hs: Vec<HostView> = [h("pc", 16), h("laptop", 22), h("big", 4)]
+    hs[0].gpus = gpus(1, 8 * G)
+    hs[1].gpus = gpus(1, 6 * G)
+    hs[2].gpus = gpus(1, 15 * G)
+    let d = Demand { gpu_mem_mb: 10 * G, ..whole(1) }
+    // Only the 15G GPU qualifies, even though the laptop has more free slots.
+    assert place(mut hs, 1, d) == [0, 0, 1]
+    // The 15G GPU is held: wait.
+    assert pick(hs, d) is .None
+    assert placeable(hs, d)
+    // Without --gpu-mem the smaller GPUs are fine.
+    assert pick(hs, whole(1)) is .Some(_)
+    let huge = Demand { gpu_mem_mb: 16 * G, ..whole(1) }
+    assert !placeable(hs, huge)
+    assert unplaceable_reason(hs, huge) == "no host has 1 GPU(s) with 16G of memory each (the biggest GPU is 15G on big)"
+}
+
+test "gpu mem counts per gpu on mixed hosts" {
+    let hs: Vec<HostView> = [h("mixed", 8)]
+    hs[0].gpus = [nvidia(6 * G), nvidia(16 * G)]
+    let one_10g = Demand { gpu_mem_mb: 10 * G, ..whole(1) }
+    assert pick(hs, one_10g) == .Some(0)
+    assert pick(hs, Demand { gpu_mem_mb: 6 * G, ..whole(2) }) == .Some(0)
+    // Only one 16G GPU.
+    assert !placeable(hs, Demand { gpu_mem_mb: 10 * G, ..whole(2) })
+    hs[0].gpus[1].free = false
+    hs[0].gpus[1].open = false
+    // The 6G one is free, too small.
+    assert pick(hs, one_10g) is .None
+    assert pick(hs, whole(1)) == .Some(0)
+    // A GPU of unknown size (configured but not seen by nvidia-smi) might fit.
+    hs[0].gpus[0].mem_mb = 0
+    assert pick(hs, one_10g) == .Some(0)
+}
+
+test "unplaceable reasons name the missing requirement" {
+    let hs: Vec<HostView> = [h("a", 4), h("b", 8)]
+    hs[1].gpus = gpus(1, 8 * G)
+    assert unplaceable_reason(hs, Demand { require: ["mac"], ..one() }) == "no configured host has tags [\"mac\"]"
+    assert unplaceable_reason(hs, Demand { cpus: 16 }) == "no host has 16 slot(s) (the most is 8 on b)"
+    assert unplaceable_reason(hs, Demand { require: ["linux"], ..whole(2) })
+        == "no host with tags [\"linux\"] has 2 GPU(s) (the most is 1 on b)"
+}
+
+test "hold back keeps room and the biggest gpus" {
+    let v: Vec<HostView> = [h("mixed", 8)]
+    v[0].mem_free_mb = 8 * G
+    v[0].gpus = [nvidia(6 * G), nvidia(16 * G), nvidia(8 * G)]
+    v[0].hold_back(6, 1, 6 * G)
+    assert v[0].used == 6 && v[0].mem_free_mb == 2 * G
+    let free: Vec<u64> = []
+    for g in v[0].gpus { if g.free { free.push(g.mem_mb) } }
+    // The 16G GPU is held back.
+    assert free == [6 * G, 8 * G]
+    // Only 2G left after the claim.
+    assert pick(v, mem(4 * G)) is .None
+    assert pick(v, mem(2 * G)) == .Some(0)
+    v[0].hold_back(0, 5, 99 * G)
+    assert v[0].gpus_free() == 0 && v[0].mem_free_mb == 0
+}
+
+test "memory math and formatting" {
+    assert mem_free_for_jobs(5632, 4096) == 1536
+    assert mem_free_for_jobs(1000, 4096) == 0
+    assert fmt_mb(512) == "512M"
+    assert fmt_mb(4096) == "4G"
+    assert fmt_mb(1536) == "1.5G"
+}
+
+test "external core math" {
+    assert external_cores(0.6, 0) == 0
+    assert external_cores(3.0, 5) == 0
+    assert external_cores(5.6, 2) == 3
+    assert external_cores(2.4, 2) == 0
+    assert external_cores(16.0, 0) == 16
+}
+
+test "overload needs load above cores and pressure" {
+    // The incident: load 17 on 8 cores, the CPU contended.
+    assert overloaded(8, .Some(17.0), .Some(93.0))
+    // No PSI (WSL1): the load alone decides.
+    assert overloaded(8, .Some(8.5), .None)
+    // Load at or under the core count is not overload.
+    assert !overloaded(8, .Some(8.0), .Some(100.0))
+    assert !overloaded(8, .Some(3.0), .None)
+    // High load from tasks stuck on I/O: the CPU isn't contended.
+    assert !overloaded(8, .Some(50.0), .Some(2.0))
+    assert overloaded(8, .Some(9.0), .Some(OVERLOAD_PRESSURE))
+    // Pressure alone (load1 still catching up) doesn't trigger it.
+    assert !overloaded(8, .Some(6.0), .Some(80.0))
+    // No load average (Windows): never.
+    assert !overloaded(8, .None, .Some(100.0))
+}
+
+test "overloaded host takes no jobs until it settles" {
+    // The busy sample said 1 core busy with other work; the run queue says otherwise.
+    let hs: Vec<HostView> = [h("contabo", 8), h("laptop", 22)]
+    hs[0].reserve = 3
+    hs[0].external = 1
+    hs[0].overloaded = true
+    let d = Demand { cpus: 4 }
+    assert hs[0].free() == 0
+    // All on the laptop.
+    assert place(mut hs, 5, d) == [0, 5]
+    // The laptop is full; wait.
+    assert pick(hs, d) is .None
+    // It can run once load settles.
+    assert placeable(hs, d)
+    // Load back under the core count: contabo takes work again.
+    hs[0].overloaded = false
+    assert pick(hs, d) == .Some(0)
+    assert hs[0].free() == 4
+}
+
+test "fallback host only gets jobs others have no room for" {
+    // contabo runs the daemon: least loaded, but it goes last.
+    let hs: Vec<HostView> = [h("contabo", 8), h("pc", 4), h("laptop", 4)]
+    hs[0].fallback = true
+    hs[1].external = 2
+    assert place(mut hs, 6, one()) == [0, 2, 4]
+    // Only when the others are full does it take jobs.
+    assert place(mut hs, 3, one()) == [3, 0, 0]
+    // A job the others can't fit goes there right away.
+    let hs: Vec<HostView> = [h("contabo", 8), h("pc", 4)]
+    hs[0].fallback = true
+    assert pick(hs, Demand { cpus: 6 }) == .Some(0)
+    // So does one only it matches.
+    hs[0].tags.push("cargo")
+    assert pick(hs, Demand { require: ["cargo"], ..one() }) == .Some(0)
+    // Several fallback hosts split by load as usual.
+    let hs: Vec<HostView> = [h("a", 4), h("b", 4)]
+    hs[0].fallback = true
+    hs[1].fallback = true
+    assert place(mut hs, 4, one()) == [2, 2]
+}

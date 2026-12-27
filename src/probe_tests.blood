@@ -1,0 +1,222 @@
+namespace lb.probe
+
+fn nvidia_gpu(index: u32, name: str, mem_mb: u64, mem_used_mb: u64, util: u32) -> Gpu {
+    Gpu { index, vendor: lb.api.GpuVendor.Nvidia, name: name.clone(), mem_mb, mem_used_mb, util }
+}
+fn amd_gpu_of(index: u32, name: str, mem_mb: u64, mem_used_mb: u64, util: u32) -> Gpu {
+    Gpu { vendor: lb.api.GpuVendor.Amd, ..nvidia_gpu(index, name, mem_mb, mem_used_mb, util) }
+}
+
+fn near(a: f64, b: f64) -> bool { a - b < 0.000000001 && b - a < 0.000000001 }
+
+fn refused(output: str) -> bool { (try parse_probe(output)).is_err() }
+
+test "parses linux" {
+    let p = parse_probe("cores 8\nuname Linux 6.8.0\nload1 2.50\nmemfree_kb 17825792\nmemtotal_kb 24607600\ncpustat 800 600\nlbprobe end\n")?
+    assert p.cores == 8
+    // Busy from the /proc/stat delta.
+    assert near(p.busy, 2.0)
+    assert p.mem_free_mb == 17408
+    assert p.mem_total_mb == 24030
+    assert p.load1 == .Some(2.5)
+    // No PSI line.
+    assert p.cpu_pressure is .None
+    assert p.uname == "Linux 6.8.0"
+    let p = parse_probe("cores 8\nload1 17.2\ncpu_some10 93.41\nlbprobe end\n")?
+    assert p.load1 == .Some(17.2) && p.cpu_pressure == .Some(93.41)
+    let p = parse_probe("cores 8\ncpu_some10 junk\nlbprobe end\n")?
+    assert p.cpu_pressure is .None
+}
+
+test "parses windows crlf" {
+    let p = parse_probe("cores 16\nuname MINGW64_NT-10.0-26320\r\nloadpct 25\r\nmemfree_kb 7361584\r\nmemtotal_kb 16695496\r\nlbprobe end\n")?
+    assert p.cores == 16
+    assert near(p.busy, 4.0)
+    assert p.mem_free_mb == 7189
+    assert p.mem_total_mb == 16304
+    assert p.load1 is .None
+}
+
+test "parses gpus" {
+    let p = parse_probe("cores 16\ngpu 0, NVIDIA GeForce RTX 2070 SUPER, 8192, 1234, 5\r\ngpu 1, A100, 40960, 0, [N/A]\ngpu junk\nlbprobe end\n")?
+    assert p.gpus.len() == 2
+    assert p.gpus[0] == nvidia_gpu(0, "NVIDIA GeForce RTX 2070 SUPER", 8192, 1234, 5)
+    assert p.gpus[1].index == 1 && p.gpus[1].util == 0
+    assert parse_probe("cores 2\nlbprobe end\n")?.gpus.is_empty()
+}
+
+// AMD fixtures: the JSON shapes in AMD's rocm-smi and amd-smi docs and bug reports, in the spellings
+// different ROCm versions use. Not captured from a machine here (none has an AMD GPU).
+
+/// ROCm 5.x rocm-smi: lower-case keys, values as strings, a warning printed before the JSON and a
+/// `system` entry that isn't a card.
+const ROCM_SMI_5: str = r#"WARNING: Unlocked monitor_devices lock; it should have been locked{"card0": {"GPU use (%)": "3", "VRAM Total Memory (B)": "17163091968", "VRAM Total Used Memory (B)": "15024128", "Card series": "Navi 21 [Radeon RX 6800/6800 XT / 6900 XT]", "Card model": "0x73bf", "Card vendor": "Advanced Micro Devices, Inc. [AMD/ATI]", "Card SKU": "001"}, "system": {"Driver version": "6.2.4"}}"#
+
+/// ROCm 6.x rocm-smi, two cards, Title Case keys and an N/A use.
+const ROCM_SMI_6: str = r#"{"card1": {"GPU use (%)": "N/A", "VRAM Total Memory (B)": "68702699520", "VRAM Total Used Memory (B)": "11071488", "Card Series": "AMD Instinct MI210", "Card Model": "0x740f", "Card Vendor": "Advanced Micro Devices, Inc. [AMD/ATI]", "Card SKU": "D67301", "GFX Version": "gfx90a"}, "card0": {"GPU use (%)": "100", "VRAM Total Memory (B)": "68702699520", "VRAM Total Used Memory (B)": "34351349760", "Card Series": "AMD Instinct MI210", "Card Model": "0x740f"}}"#
+
+test "parses rocm smi" {
+    let p = parse_probe("cores 8\nrocm_smi $ROCM_SMI_5\r\nlbprobe end\n")?
+    assert p.gpus == [amd_gpu_of(0, "Navi 21 [Radeon RX 6800/6800 XT / 6900 XT]", 16368, 14, 3)]
+    let p = parse_probe("cores 8\nrocm_smi $ROCM_SMI_6\nlbprobe end\n")?
+    assert p.gpus == [amd_gpu_of(0, "AMD Instinct MI210", 65520, 32760, 100), amd_gpu_of(1, "AMD Instinct MI210", 65520, 10, 0)]
+    // Not JSON (no driver loaded), or no product name: no GPU, or a generic one.
+    assert parse_probe("cores 2\nrocm_smi ERROR: amdgpu not found in modules\nlbprobe end\n")?.gpus.is_empty()
+    let p = parse_probe("cores 2\nrocm_smi {\"card3\": {}}\nlbprobe end\n")?
+    assert p.gpus[0].index == 3 && p.gpus[0].name == "AMD GPU"
+}
+
+test "parses amd smi" {
+    // ROCm 6.1: lists, {"value", "unit"} objects.
+    let statics = r#"[{"gpu": 0, "asic": {"market_name": "AMD Instinct MI300X", "vendor_id": "0x1002", "device_id": "0x74a1", "target_graphics_version": "gfx942"}}, {"gpu": 1, "asic": {"market_name": "N/A"}}]"#
+    let metrics = r#"[{"gpu": 0, "usage": {"gfx_activity": {"value": 42, "unit": "%"}, "umc_activity": {"value": 0, "unit": "%"}, "mm_activity": "N/A"}, "mem_usage": {"total_vram": {"value": 196592, "unit": "MB"}, "used_vram": {"value": 283, "unit": "MB"}, "free_vram": {"value": 196309, "unit": "MB"}}}, {"gpu": 1, "usage": {"gfx_activity": "N/A"}, "mem_usage": {"total_vram": {"value": 192, "unit": "GB"}, "used_vram": {"value": 0, "unit": "GB"}}}]"#
+    let p = parse_probe("cores 8\namd_smi_static $statics\namd_smi_metric $metrics\nlbprobe end\n")?
+    assert p.gpus == [amd_gpu_of(0, "AMD Instinct MI300X", 196592, 283, 42), amd_gpu_of(1, "AMD GPU", 196608, 0, 0)]
+    // ROCm 6.0: strings with units. ROCm 6.4+: wrapped in gpu_data.
+    let statics = r#"{"gpu_data": [{"gpu": 0, "asic": {"market_name": "Radeon RX 7900 XTX"}}]}"#
+    let metrics = r#"{"gpu_data": [{"gpu": 0, "usage": {"gfx_activity": "7 %"}, "mem_usage": {"total_vram": "24560 MB", "used_vram": "1024 MB"}}]}"#
+    let p = parse_probe("cores 8\namd_smi_static $statics\namd_smi_metric $metrics\nlbprobe end\n")?
+    assert p.gpus == [amd_gpu_of(0, "Radeon RX 7900 XTX", 24560, 1024, 7)]
+    // Only the static call answered: the GPU counts, size unknown.
+    let p = parse_probe("cores 8\namd_smi_static $statics\nlbprobe end\n")?
+    assert p.gpus.len() == 1 && p.gpus[0].mem_mb == 0
+}
+
+test "nvidia and amd on one host" {
+    let p = parse_probe("cores 8\ngpu 0, NVIDIA RTX A2000, 6138, 0, 0\nrocm_smi $ROCM_SMI_5\nlbprobe end\n")?
+    assert p.gpus.len() == 2
+    assert p.gpus[0].vendor == lb.api.GpuVendor.Nvidia && p.gpus[0].index == 0
+    assert p.gpus[1].vendor == lb.api.GpuVendor.Amd && p.gpus[1].index == 0
+}
+
+/// Write an executable `path` that runs `body`.
+fn fake_bin(path: str, body: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.write_text(path, "#!/bin/sh\n$body\n")?
+    let _ = std.sys.Process.run(std.sys.Command { args: ["755", path.clone()], ..std.sys.command("chmod") })?
+}
+
+/// Run the Linux probe with `PATH` set to `path` and these tools.
+fn run_linux_probe(path: str, tools: Vec<str>) -> ProbeResult needs { std.sys.Process } fails { std.sys.IoError, lb.Fail } {
+    let script = "PATH=$path:/usr/bin:/bin; ${probe_script(lb.config.Os.Linux, "/nonexistent/lb", tools)}"
+    let out = std.sys.run_bytes(std.sys.Command { args: ["-c", script], ..std.sys.command("bash") }, 0)?
+    parse_probe(std.text.from_utf8_lossy(out.stdout))?
+}
+
+fn amd_gpus(p: ProbeResult) -> Vec<Gpu> {
+    let out: Vec<Gpu> = []
+    for g in p.gpus { if g.vendor == lb.api.GpuVendor.Amd { out.push(g.clone()) } }
+    out
+}
+
+test "probe script reads rocm smi" {
+    provide { std.sys.Host } {
+        // Pretty-printed over several lines, with CRLF: the probe joins it.
+        let pretty = ROCM_SMI_6.replace(", ", ",\r\n  ")
+        let dir = std.r#test.TempDir.with_prefix("lb-probe-rocm")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        fake_bin(dir.join("rocm-smi")?, "cat <<'EOF'\n$pretty\nEOF")?
+        let gpus = amd_gpus(run_linux_probe(dir.path(), [])?)
+        assert gpus.len() == 2
+        assert gpus[0].index == 0 && gpus[0].util == 100
+    }
+}
+
+test "probe script reads amd smi" {
+    provide { std.sys.Host } {
+        // amd-smi only: both calls run.
+        let dir = std.r#test.TempDir.with_prefix("lb-probe-amdsmi")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        fake_bin(dir.join("amd-smi")?, r#"case "$1" in static) echo '[{"gpu": 0, "asic": {"market_name": "AMD Radeon PRO W7900"}}]';; metric) echo '[{"gpu": 0, "mem_usage": {"total_vram": {"value": 49136, "unit": "MB"}}}]';; esac"#)?
+        let gpus = amd_gpus(run_linux_probe(dir.path(), [])?)
+        assert gpus.len() == 1
+        assert gpus[0].name == "AMD Radeon PRO W7900" && gpus[0].mem_mb == 49136
+    }
+}
+
+test "gpu probe runs without nvidia smi" {
+    provide { std.sys.Host } {
+        let p = run_linux_probe("/nonexistent", [])?
+        assert p.gpus.is_empty()
+        // The base dir doesn't exist: its nearest parent (/) is measured.
+        let free = p.disk_free_mb ?? std.u64.MAX
+        let total = p.disk_total_mb ?? 0
+        assert total > 0 && free <= total
+        // The real /proc/meminfo: total and free both read.
+        assert p.mem_total_mb > 0 && p.mem_free_mb > 0
+        assert p.mem_free_mb <= p.mem_total_mb
+        // CPU pressure is read where the kernel has PSI.
+        let psi = (try std.sys.Fs.read("/proc/pressure/cpu")).is_ok()
+        assert (p.cpu_pressure is .Some(_)) == psi
+        assert p.load1 is .Some(_)
+    }
+}
+
+test "measures local disk" {
+    provide { std.sys.Host } {
+        let d = local_disk("/")
+        assert d is .Some(_)
+        if d is .Some(x) { assert x.1 > 0 && x.0 <= x.1 }
+    }
+}
+
+test "parses disk" {
+    let p = parse_probe("cores 2\ndisk_kb 1048576 4194304\r\nlbprobe end\n")?
+    assert p.disk_free_mb == .Some(1024) && p.disk_total_mb == .Some(4096)
+    assert parse_probe("cores 2\ndisk_kb x\nlbprobe end\n")?.disk_free_mb is .None
+}
+
+test "falls back to loadavg and clamps" {
+    assert parse_probe("cores 4\nload1 9.0\nlbprobe end\n")?.busy == 4.0
+    // An empty LoadPercentage means idle.
+    assert parse_probe("cores 4\nloadpct \r\nlbprobe end\n")?.busy == 0.0
+}
+
+test "rejects garbage and truncated" {
+    assert refused("")
+    assert refused("bash: nproc: command not found\nlbprobe end")
+    // No end marker.
+    assert refused("cores 4\n")
+}
+
+test "parses tools" {
+    let p = parse_probe("cores 4\ntool cargo\r\ntool node\ntool cargo\ntool a;b\ntool \nlbprobe end\n")?
+    assert p.tools == ["cargo", "node"]
+    assert parse_probe("cores 2\nlbprobe end\n")?.tools.is_empty()
+}
+
+test "tool probe finds tools on path" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("lb-probe-tools")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fake = dir.join("lbfaketool")?
+        fake_bin(fake, "")?
+        let p = run_linux_probe(dir.path(), ["lbfaketool", "lb-no-such-tool", "bash"])?
+        assert p.tools == ["lbfaketool", "bash"]
+        // Not on PATH, not found.
+        assert run_linux_probe("/nonexistent", ["lbfaketool"])?.tools.is_empty()
+        // The Microsoft Store's python3 stand-in doesn't count; a real python3 installed from the
+        // Store (also in WindowsApps) does.
+        let apps = dir.join("WindowsApps")?
+        std.sys.Fs.make_dir_all(apps)?
+        let stub = dir.join("AppInstallerPythonRedirector.exe")?
+        fake_bin(stub, "")?
+        std.sys.Fs.symlink(stub, "$apps/python3")?
+        std.sys.Fs.symlink(fake, "$apps/lbfaketool")?
+        assert run_linux_probe(apps, ["python3", "lbfaketool"])?.tools == ["lbfaketool"]
+    }
+}
+
+test "scripts are wrapped" {
+    for os in [lb.config.Os.Linux, lb.config.Os.Windows] {
+        let s = probe_script(os, "~/.loadbearer", [])
+        // No tool loop without tools.
+        assert !s.contains("for t in")
+        let t = probe_script(os, "~/.loadbearer", ["cargo", "x;rm", "node"])
+        assert t.contains("for t in cargo node; do") && !t.contains("@")
+        assert s.contains("nvidia-smi") && s.contains("rocm-smi")
+        assert !s.contains("@GPU@") && !s.contains("@DISK@")
+        assert s.contains(r#""$HOME"/$'.loadbearer'"#)
+        assert s.starts_with("main() {")
+        assert s.trim_end().ends_with("main </dev/null 2>&1")
+    }
+}

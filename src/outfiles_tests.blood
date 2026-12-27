@@ -1,0 +1,120 @@
+namespace lb.outfiles
+
+fn tar_of(dir: str, names: Vec<str>) -> Vec<u8> needs { std.sys.Process } fails { std.sys.IoError } {
+    let args: Vec<str> = ["-C", dir.clone(), "-chf", "-", "--"]
+    for n in names { args.push(n.clone()) }
+    let out = std.sys.run_bytes(std.sys.Command { args: move args, ..std.sys.command("tar") }, 0)?
+    assert out.status == .Code(0)
+    out.stdout.clone()
+}
+
+fn put(path: str, bytes: [u8]) needs { std.sys.Fs } fails { lb.Fail } { write(path, bytes, false)? }
+
+/// One tar header; `data` follows it, padded.
+fn entry(name: str, kind: u8, mode: str, link: str, data: [u8]) -> Vec<u8> {
+    let h = std.bytes.Bytes.zeroed(512)
+    h.copy_from_str(0, name, 0, name.len())
+    h.copy_from_str(100, mode, 0, mode.len())
+    let digits = "00000000000"
+    let n = data.len()
+    let size: Vec<u8> = std.bytes.of_str(digits)
+    let i: u64 = 11
+    while n > 0 {
+        i -= 1
+        size[i] = '0' + (n % 8).to_u8()
+        n = n / 8
+    }
+    h.copy_from_slice(124, size, 0, 11)
+    h.set(156, kind)
+    h.copy_from_str(157, link, 0, link.len())
+    h.push_bytes(data)
+    h.resize((h.len() + 511) / 512 * 512, 0)
+    std.bytes.Bytes.into_vec(move h)
+}
+
+test "unpacks gnu tar with long names, dirs and links" {
+    provide { std.sys.Host } {
+        let src = std.r#test.TempDir.with_prefix("lb-out-src")?
+        defer std.r#test.TempDir.close_quiet(move src)
+        let dst = std.r#test.TempDir.with_prefix("lb-out-dst")?
+        defer std.r#test.TempDir.close_quiet(move dst)
+        let s = src.path()
+        let d = dst.path()
+        let long = "${std.text.repeat("d", 80)}/${std.text.repeat("n", 120)}.txt"
+        put("$s/$long", "long")?
+        put("$s/out/a.bin", b"\x00\x01\x02\xff")?
+        put("$s/out/sub/b.txt", "b\r\n")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$s/out/a.bin"), std.path.OsPath.from_str("$s/out/hard.bin"))?
+        std.sys.Fs.symlink("a.bin", "$s/out/sym")?
+        put("$s/café ✓.txt", "u")?
+        write("$s/out/run.sh", "x", true)?
+        let x = extract(tar_of(s, ["out", long.clone(), "café ✓.txt"])?, d)?
+        assert std.sys.Fs.read("$d/out/a.bin")? == b"\x00\x01\x02\xff"
+        assert std.sys.Fs.read("$d/out/hard.bin")? == b"\x00\x01\x02\xff"
+        assert std.sys.Fs.read_text("$d/out/sub/b.txt")? == "b\r\n"
+        assert std.sys.Fs.read_text("$d/$long")? == "long"
+        assert std.sys.Fs.read_text("$d/café ✓.txt")? == "u"
+        assert std.sys.Fs.read("$d/out/sym")? == b"\x00\x01\x02\xff"
+        assert std.sys.Fs.stat("$d/out/sym")?.kind == .File
+        assert x.files.contains(long)
+        assert x.skipped.is_empty()
+        // Only the executable bit comes along.
+        assert std.sys.Fs.stat("$d/out/run.sh")?.mode & 0o777 == 0o755
+        assert std.sys.Fs.stat("$d/out/a.bin")?.mode & 0o111 == 0
+    }
+}
+
+test "refuses paths that leave the destination" {
+    for bad in ["/etc/passwd", "../x", "a/../../x", "C:/x", "a\\b", "", "./", "a\0b", ".."] { assert safe_parts(bad) is .None }
+    assert safe_parts("./a//b/") == .Some(["a", "b"])
+    provide { std.sys.Host } {
+        // A hand-made archive with an entry that climbs out.
+        let tar = entry("../evil.t", '0', "0000644", "", "xxx")
+        for _ in 0..1024 { tar.push(0) }
+        let parent = std.r#test.TempDir.with_prefix("lb-out")?
+        defer std.r#test.TempDir.close_quiet(move parent)
+        let dst = "${parent.path()}/d"
+        let x = extract(tar, dst)?
+        assert x.files.is_empty()
+        assert x.skipped == ["../evil.t (path leaves the output dir)"]
+        assert !std.sys.Fs.exists("${parent.path()}/evil.t")?
+        // Cut short.
+        assert (try extract(tar.view_of()[..514], dst)) == .Err(lb.Fail.new("the archive is cut short"))
+    }
+}
+
+test "links and odd entries can't reach outside" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("lb-out")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = "${dir.path()}/d"
+        let tar: Vec<u8> = []
+        for e in [
+            entry("s", '2', "0000777", "/etc", ""),
+            entry("h", '1', "0000644", "/etc/passwd", ""),
+            entry("h2", '1', "0000644", "missing", ""),
+            entry("fifo", '6', "0000644", "", ""),
+            // The long name of the next entry, by GNU and by pax header, climbs out.
+            entry("././@LongLink", 'L', "0000644", "", "../gnu\0"),
+            entry("fine", '0', "0000644", "", "x"),
+            entry("pax", 'x', "0000644", "", "15 path=../pax\n"),
+            entry("fine", '0', "0000644", "", "x"),
+            entry("ok", '0', "0000644", "", "x"),
+        ] { tar.append_copy(e) }
+        let x = extract(tar, d)?
+        assert x.files == ["ok"] && x.bytes == 1
+        assert x.skipped == ["s (not a regular file)", "h (link to /etc/passwd)", "h2 (link to missing)", "fifo (not a regular file)",
+            "../gnu (path leaves the output dir)", "../pax (path leaves the output dir)"]
+        assert std.sys.Fs.list(d)?.len() == 1 && std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}
+
+test "bad numbers and sizes are errors" {
+    assert octal(b"0000644\0")? == 0o644
+    assert octal(b"   17 \0")? == 15
+    assert octal(b"\0\0")? == 0
+    assert (try octal(b"\x80\x00\x01")) == .Err(lb.Fail.new("archive entry too large"))
+    assert (try octal(b"12x\0")) == .Err(lb.Fail.new("bad number \"12x\" in archive"))
+    assert (try octal(b"8")).is_err() && (try octal(b"-1")).is_err() && (try octal(b"+")).is_err()
+    assert (try octal(b"7777777777777777777777777")).is_err()
+}

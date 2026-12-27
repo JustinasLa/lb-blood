@@ -1,0 +1,167 @@
+/// `--here`: a snapshot of the submitter's git working tree.
+///
+/// The snapshot is a commit with no parent whose tree is the working tree as `git add -A` sees it:
+/// tracked files with their uncommitted changes plus untracked files that aren't ignored. It is
+/// built with a temporary index file, so the user's index, stash, branches and refs are left alone
+/// (only loose objects are added to the object store, as `git add` would).
+///
+/// The commit's author, committer and dates are fixed, so the same tree always gives the same commit
+/// id: the daemon and the hosts keep snapshots by that id and reuse them.
+namespace lb.snapshot
+
+/// Largest snapshot pack lb sends (also the daemon's upload limit).
+pub const MAX_SNAPSHOT: u64 = 256 * 1024 * 1024
+
+pub struct Snapshot {
+    /// The snapshot commit's id.
+    pub commit: str
+    /// A git pack with every object the commit needs.
+    pub pack: Vec<u8>
+    /// Where `dir` is inside the repository ("" at the top), with a `/` at the end.
+    pub prefix: str
+    /// The repository's top directory.
+    pub top: str
+}
+
+/// A working-tree snapshot commit before packing, so callers can check if the daemon already has it
+/// before spending CPU running `git pack-objects`.
+@derive(Eq, Show)
+pub struct Prepared {
+    /// The snapshot commit's id.
+    pub commit: str
+    /// Where `dir` is inside the repository ("" at the top), with a `/` at the end.
+    pub prefix: str
+    /// The repository's top directory.
+    pub top: str
+}
+
+/// A snapshot commit and pack id: 40 or 64 lowercase hex digits.
+pub fn is_commit_id(s: str) -> bool {
+    if s.len() != 40 && s.len() != 64 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+/// Runs `git -C dir ARGS` with `env` added to ours and `input` on its stdin (none when empty), and
+/// gives its stdout.
+fn git(dir: str, args: Vec<str>, env: Vec<(str, str)>, input: str) -> Vec<u8> needs { std.sys.Env, std.sys.Process } fails { lb.Fail } {
+    let all: Vec<str> = ["-C", dir.clone()]
+    for a in args { all.push(a.clone()) }
+    let cmd = std.sys.Command { args: move all, ..std.sys.command("git") }
+    if !env.is_empty() {
+        let vars: Vec<str> = []
+        for e in env { vars.push("${e.0}=${e.1}") }
+        for v in std.sys.Env.vars() {
+            let ours = false
+            for e in env { if e.0 == v.0 { ours = true } }
+            if !ours { vars.push("${v.0}=${v.1}") }
+        }
+        cmd.env = .Some(move vars)
+    }
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let status = try { run(cmd, input, mut out, mut err)? } catch {
+        std.sys.IoError { kind, .. } => fail lb.Fail.new("cannot run git: $kind")
+    }
+    if status != .Code(0) { fail lb.Fail.new("git ${args[0]} failed: ${std.text.from_utf8_lossy(err).trim()}") }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn run(cmd: std.sys.Command, input: str, mut out: std.bytes.Bytes, mut err: std.bytes.Bytes) -> std.sys.Exit needs { std.sys.Process } fails { std.sys.IoError } {
+    let stdin: std.sys.StdinMode = if input.is_empty() { .Null } else { .Pipe }
+    let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin, ..std.sys.SpawnOptions.piped() })?
+    let drained = try drain(mut c, input, mut out, mut err)
+    if drained.is_err() {
+        std.sys.IoChild.abort(move c)
+        drained?
+        return .Unknown
+    }
+    std.sys.IoChild.close_exit(move c)?
+}
+
+fn drain(mut c: std.sys.IoChild, input: str, mut out: std.bytes.Bytes, mut err: std.bytes.Bytes) needs { std.sys.Process } fails { std.sys.IoError } {
+    // git may exit without reading its input; its own error says more than a broken pipe.
+    if !input.is_empty() { let _ = try c.write_all(input) }
+    c.close_stdin()
+    // Reading one stream buffers the other, so neither can block git.
+    while c.read_stdout_some(mut out)? > 0 {}
+    while c.read_stderr_some(mut err)? > 0 {}
+}
+
+fn text(b: [u8]) -> str { std.text.from_utf8_lossy(b).trim() }
+
+/// Build the snapshot commit for the working tree containing `dir` without packing it yet.
+pub fn prepare(dir: str) -> Prepared needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { lb.Fail } {
+    // Combine three rev-parse queries into one git process.
+    let raw = try {
+        git(dir, ["rev-parse", "--show-toplevel", "--show-prefix", "--path-format=absolute", "--git-path", "index"], [], "")?
+    } catch {
+        lb.Fail { .. } => fail lb.Fail.new("--here needs a git repository, and $dir is not inside one.\nFix: run lb from your project's directory, `git init` it, or use --repo URL --rev REV.")
+    }
+    let info = std.text.from_utf8_lossy(raw)
+    let lines: Vec<str> = []
+    for l in info.split("\n") { lines.push(std.text.trim_bytes(l, { c => c == '\r' })) }
+    while lines.len() < 3 { lines.push("") }
+    let top = lines[0].clone()
+    let prefix = lines[1].clone()
+    let real_index = lines[2].clone()
+    if top.is_empty() || real_index.is_empty() {
+        fail lb.Fail.new("unexpected git rev-parse output: ${std.json.encode(info)}")
+    }
+    let head = match (try git(top, ["rev-parse", "-q", "--verify", "HEAD"], [], "")) { .Ok(b) => text(b), .Err(_) => "" }
+
+    // Start from a copy of the real index so `git add` can trust its stat data instead of hashing
+    // every file again.
+    let seed = std.sys.Fs.temp_seed("lb-index")
+    let index = std.path.join(std.sys.temp_dir(), "lb-index-${seed.0}-${lb.api.now_ms()}-${seed.1}")
+    let made = try write_tree(top, real_index, index)
+    let _ = try std.sys.Fs.remove(index)
+    let _ = try std.sys.Fs.remove("$index.lock")
+    let tree = made?
+
+    let msg = if head.is_empty() {
+        "lb snapshot of a working tree with no commits"
+    } else {
+        "lb snapshot of $head plus uncommitted changes"
+    }
+    let commit = text(git(top, ["commit-tree", "--no-gpg-sign", tree, "-m", msg], [
+        ("GIT_AUTHOR_NAME", "lb"),
+        ("GIT_AUTHOR_EMAIL", "lb@localhost"),
+        ("GIT_AUTHOR_DATE", "946684800 +0000"),
+        ("GIT_COMMITTER_NAME", "lb"),
+        ("GIT_COMMITTER_EMAIL", "lb@localhost"),
+        ("GIT_COMMITTER_DATE", "946684800 +0000"),
+    ], "")?)
+    if !is_commit_id(commit) { fail lb.Fail.new("git commit-tree gave ${std.json.encode(commit)}") }
+    Prepared { commit, prefix, top }
+}
+
+/// The tree of everything `git add -A` takes, built in the temporary index file `index`.
+fn write_tree(top: str, real_index: str, index: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { lb.Fail } {
+    let _ = try std.sys.Fs.copy_file(real_index, index)
+    let _ = git(top, ["-c", "advice.addEmbeddedRepo=false", "add", "-A", "--", "."], [("GIT_INDEX_FILE", index.clone())], "")?
+    text(git(top, ["write-tree"], [("GIT_INDEX_FILE", index.clone())], "")?)
+}
+
+/// Pack `commit` from `top`. When `base` is given (a commit whose tree the receiver already has),
+/// only the objects not in `base`'s tree are packed. `--window=0` + `pack.compression=1` skips
+/// expensive cross-file delta search and makes every packed object standalone (no `--fix-thin`
+/// needed).
+pub fn pack(top: str, commit: str, base: Option<str>) -> Vec<u8> needs { std.sys.Env, std.sys.Process } fails { lb.Fail } {
+    let revs = if base is .Some(b) { "$commit\n^$b^{tree}\n" } else { "$commit\n" }
+    let pack = git(top, ["-c", "pack.compression=1", "pack-objects", "--stdout", "-q", "--revs", "--window=0"], [], revs)?
+    if pack.len() > MAX_SNAPSHOT {
+        fail lb.Fail.new("the snapshot is ${pack.len() >> 20} MB compressed, over the ${MAX_SNAPSHOT >> 20} MB limit for --here.\nFix: add large files to .gitignore, or commit and push them and use --repo URL --rev REV.")
+    }
+    pack
+}
+
+/// Snapshot the working tree of the git repository that contains `dir`.
+pub fn take(dir: str) -> Snapshot needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { lb.Fail } {
+    let p = prepare(dir)?
+    let bytes = pack(p.top, p.commit, .None)?
+    Snapshot { commit: p.commit.clone(), pack: move bytes, prefix: p.prefix.clone(), top: p.top.clone() }
+}

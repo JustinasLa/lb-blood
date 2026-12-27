@@ -1,0 +1,485 @@
+/// Pure placement logic. No I/O, so it is easy to test.
+///
+/// A host's usable capacity is `slots - reserve`. Its load is the cpus our own running jobs hold plus
+/// the busy cores that aren't ours. A job goes to the eligible host with the lowest
+/// `(used + external + cpus) / capacity`, which makes N identical jobs split in proportion to
+/// capacity.
+///
+/// GPUs are whole units: a job that asks for N GPUs only goes to a host with N GPUs that are neither
+/// held by our jobs nor busy with other work, and with `gpu_mem_mb` only GPUs with at least that much
+/// memory count. A job's GPUs all come from one vendor, and a vendor tag in `requires` (`nvidia`,
+/// `amd`) limits it to that vendor's GPUs (see [[take_gpus]]).
+///
+/// Memory: a job with `mem_mb` only goes to a host whose `mem_free_mb` (the daemon's estimate) is at
+/// least that. Jobs without it ignore memory.
+///
+/// A dedicated host (a Colab runtime, which costs money while it runs) only takes jobs that name it
+/// or one of its own tags in `requires`.
+///
+/// Overload: busy cores (a short `/proc/stat` sample, capped at the core count) can't show work that
+/// is *waiting* for a core. So a Linux host whose 1-minute load is above its core count, with CPU
+/// pressure confirming that tasks wait for a CPU, is [[overloaded]] and takes no new jobs until the
+/// load drops back (see [[overloaded]] for why this doesn't flap).
+///
+/// A fallback host (by default the daemon's own machine) only gets a job when no other eligible host
+/// has room for it.
+namespace lb.scheduler
+
+@derive(Eq, Show)
+pub struct HostView {
+    pub name: str
+    /// Online, enabled, not suspect.
+    pub schedulable: bool
+    /// false until the first good probe: memory and GPUs are unknown, so [[HostView.could_fit]]
+    /// assumes they would fit.
+    pub probed: bool
+    pub slots: u32
+    pub reserve: u32
+    /// cpus held by our running jobs.
+    pub used: u32
+    /// Busy cores that are not ours (see [[external_cores]]).
+    pub external: u32
+    pub tags: Vec<str>
+    /// GPUs jobs may use on this host.
+    pub gpus: Vec<GpuView>
+    /// Physical RAM; 0 if the probe couldn't tell (then any `mem_mb` could fit).
+    pub mem_total_mb: u64
+    /// RAM a new job can count on: the probed free memory minus what jobs started since then were
+    /// promised (see [[mem_free_for_jobs]]).
+    pub mem_free_mb: u64
+    /// Dedicated host: a job must require one of these tags.
+    pub opt_in: Option<Vec<str>>
+    /// More runnable tasks than cores (see [[overloaded]]): no new jobs.
+    pub overloaded: bool
+    /// Only used when no other eligible host has room.
+    pub fallback: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct GpuView {
+    pub vendor: lb.api.GpuVendor = lb.api.GpuVendor.Nvidia
+    /// Total memory; 0 if unknown (then any `gpu_mem_mb` could fit).
+    pub mem_mb: u64 = 0
+    /// Idle: no job of ours on it, whole or shared, and not busy with other work. A job with whole
+    /// GPUs needs idle ones.
+    pub free: bool = false
+    /// Shared jobs may start here: no job of ours has it to itself, it isn't busy with other work,
+    /// and no waiting job is holding it back.
+    pub open: bool = false
+    /// Thousandths of it that our shared jobs hold.
+    pub share_used: u32 = 0
+    /// Memory a new shared job can count on (see [[gpu_mem_room]]). Ignored when `mem_mb` is 0.
+    pub mem_room_mb: u64 = 0
+}
+
+/// A whole GPU, in thousandths.
+pub const WHOLE_GPU: u32 = 1000
+
+/// An idle GPU with nothing of ours on it.
+pub fn GpuView.idle(vendor: lb.api.GpuVendor, mem_mb: u64) -> GpuView {
+    GpuView { vendor, mem_mb, free: true, open: true, share_used: 0, mem_room_mb: mem_mb }
+}
+
+/// Does a GPU with `mem_mb` (0 = unknown) have at least `need_mb`?
+pub fn GpuView.fits(mem_mb: u64, need_mb: u64) -> bool { mem_mb == 0 || mem_mb >= need_mb }
+
+/// Could this GPU ever serve the job: the right vendor and big enough? A GPU of unknown vendor (from
+/// `gpus = N`) matches any vendor tag.
+priv fn GpuView.suits(g: GpuView, d: Demand) -> bool {
+    if !GpuView.fits(g.mem_mb, d.gpu_mem_mb) { return false }
+    let .Some(v) = d.gpu_vendor() else { return true }
+    g.vendor == v || g.vendor == lb.api.GpuVendor.Unknown
+}
+
+/// Is there room on it now for a shared job taking `share` thousandths and `d.gpu_mem_mb` of its
+/// memory?
+priv fn GpuView.share_fits(g: GpuView, d: Demand, share: u32) -> bool {
+    g.open && g.suits(d) && g.share_used.saturating_add(share) <= WHOLE_GPU
+        && (g.mem_mb == 0 || g.mem_room_mb >= d.gpu_mem_mb)
+}
+
+/// Memory on a GPU of `total_mb` that a new shared job can count on.
+///
+/// The probe shows what was in use (`probed_used_mb`, other work and ours), but it is up to a probe
+/// interval old and a job that just started hasn't allocated yet. So memory promised to our jobs that
+/// started since (`unsettled_mb`, as with `--mem`) is added to it. And a job may not use all it was
+/// promised yet, or only at its peak, so the GPU never counts as having more room than what all our
+/// shared jobs on it were promised (`promised_mb`) leaves: the larger of the two is taken as used.
+pub fn gpu_mem_room(total_mb: u64, probed_used_mb: u64, unsettled_mb: u64, promised_mb: u64) -> u64 {
+    total_mb.saturating_sub(std.num.max(probed_used_mb.saturating_add(unsettled_mb), promised_mb))
+}
+
+/// The most GPUs of one vendor that suit the job (idle ones only if `free_only`): a job's GPUs never
+/// mix vendors.
+fn gpus_suiting(gpus: Vec<GpuView>, d: Demand, free_only: bool) -> u32 {
+    let most: u32 = 0
+    for v in [lb.api.GpuVendor.Nvidia, lb.api.GpuVendor.Amd, lb.api.GpuVendor.Unknown] {
+        let n: u32 = 0
+        for g in gpus { if g.vendor == v && g.suits(d) && (g.free || !free_only) { n += 1 } }
+        most = std.num.max(most, n)
+    }
+    most
+}
+
+/// Pick the GPUs for a job that [[pick]] placed on this host, mark them taken and return their
+/// positions, or `.None` if they don't fit (then nothing changes). See [[choose_gpus]].
+pub fn take_gpus(mut gpus: Vec<GpuView>, d: Demand) -> Option<Vec<u64>> {
+    let .Some(picked) = choose_gpus(gpus, d) else { return .None }
+    apply_gpus(mut gpus, picked, d)
+    .Some(picked)
+}
+
+/// The positions of the GPUs a job would get, or `.None` if they don't fit.
+///
+/// Whole GPUs: `d.gpus` idle ones that suit it, all of one vendor (the first vendor in `gpus` order
+/// that has enough), in index order.
+///
+/// A shared job: the one GPU with room for it that is already the fullest (most share held, then
+/// least memory left), so shared jobs pack together and leave other GPUs idle for jobs that need
+/// whole ones.
+pub fn choose_gpus(gpus: Vec<GpuView>, d: Demand) -> Option<Vec<u64>> {
+    if d.gpu_share is .Some(share) {
+        let best: Option<u64> = .None
+        for i in 0..gpus.len() {
+            if !gpus[i].share_fits(d, share) { continue }
+            if best is .Some(b) && !fuller(gpus[i], gpus[b]) { continue }
+            best = .Some(i)
+        }
+        return if best is .Some(b) { .Some([b]) } else { .None }
+    }
+    if d.gpus == 0 { return .Some([]) }
+    let want = d.gpus.to_u64()
+    // Trying a vendor again at its next GPU changes nothing: it had too few the first time.
+    for first in gpus {
+        let picked: Vec<u64> = []
+        for i in 0..gpus.len() {
+            let g = gpus[i]
+            if picked.len() < want && g.vendor == first.vendor && g.free && g.suits(d) { picked.push(i) }
+        }
+        if picked.len() == want { return .Some(picked) }
+    }
+    .None
+}
+
+/// Does a shared job rather go on `a` than on `b`? On a tie the earlier one keeps it.
+fn fuller(a: GpuView, b: GpuView) -> bool {
+    let held_a = a.share_used.to_u64() + (if a.free { 0 } else { 1 })
+    let held_b = b.share_used.to_u64() + (if b.free { 0 } else { 1 })
+    if held_a != held_b { return held_a > held_b }
+    let room_a = if a.mem_mb == 0 { std.u64.MAX } else { a.mem_room_mb }
+    let room_b = if b.mem_mb == 0 { std.u64.MAX } else { b.mem_room_mb }
+    room_a < room_b
+}
+
+/// Mark the GPUs at `picked` as taken by the job.
+pub fn apply_gpus(mut gpus: Vec<GpuView>, picked: Vec<u64>, d: Demand) {
+    for i in picked {
+        if i >= gpus.len() { continue }
+        let g = gpus[i]
+        g.free = false
+        if d.gpu_share is .Some(share) {
+            g.share_used = g.share_used.saturating_add(share)
+            g.mem_room_mb = g.mem_room_mb.saturating_sub(d.gpu_mem_mb)
+        } else {
+            g.open = false
+        }
+        gpus[i] = g
+    }
+}
+
+/// How many jobs like `d` the GPUs in `gpus` could take at once, as far as GPUs go (at most a few
+/// thousand). `std.u32.MAX` for a job without GPUs.
+pub fn gpu_jobs_fit(gpus: Vec<GpuView>, d: Demand) -> u32 {
+    if !d.uses_gpu() { return std.u32.MAX }
+    let left = gpus.clone()
+    let n: u32 = 0
+    while n < 4096 && take_gpus(mut left, d) is .Some(_) { n += 1 }
+    n
+}
+
+@derive(Eq, Show)
+pub struct Demand {
+    pub cpus: u32 = 0
+    /// Whole GPUs, each to itself.
+    pub gpus: u32 = 0
+    /// A job that shares one GPU: its share in thousandths (0 when it only asked for GPU memory).
+    /// `gpus` is then 0.
+    pub gpu_share: Option<u32> = .None
+    /// RAM the job needs free (0 = don't care).
+    pub mem_mb: u64 = 0
+    /// GPU memory: whole GPUs must have at least this much in total; a shared job needs this much of
+    /// its GPU's room (0 = any).
+    pub gpu_mem_mb: u64 = 0
+    /// Tags the host must have (`requires`, a keyword in Blood).
+    pub require: Vec<str> = []
+    /// Hosts this job already failed on; avoided while another host could run it.
+    pub avoid: Vec<str> = []
+}
+
+/// What the scheduler needs to know about a job.
+pub fn Demand.of(spec: lb.api.JobSpec, avoid: Vec<str>) -> Demand {
+    Demand {
+        cpus: spec.cpus_or_1(),
+        gpus: spec.whole_gpus(),
+        gpu_share: spec.gpu_share_milli(),
+        mem_mb: spec.mem(),
+        gpu_mem_mb: spec.gpu_mem(),
+        require: spec.require.clone(),
+        avoid: avoid.clone(),
+    }
+}
+
+/// The GPU vendor a tag in `requires` asks for (`nvidia`, `amd`).
+pub fn Demand.gpu_vendor(d: Demand) -> Option<lb.api.GpuVendor> {
+    for t in d.require { if lb.api.GpuVendor.from_tag(t) is .Some(v) { return .Some(v) } }
+    .None
+}
+
+/// Does it need a GPU, whole or shared?
+pub fn Demand.uses_gpu(d: Demand) -> bool { d.gpus > 0 || d.gpu_share is .Some(_) }
+
+pub fn HostView.capacity(h: HostView) -> u32 { h.slots.saturating_sub(h.reserve) }
+
+/// Slots free for new jobs: none while overloaded.
+pub fn HostView.free(h: HostView) -> u32 {
+    if h.overloaded { return 0 }
+    h.capacity().saturating_sub(h.used).saturating_sub(h.external)
+}
+
+/// Free GPUs, of any vendor or size.
+pub fn HostView.gpus_free(h: HostView) -> u32 {
+    let n: u32 = 0
+    for g in h.gpus { if g.free { n += 1 } }
+    n
+}
+
+/// Leave room for jobs that are waiting for this host: `cpus` more in use, `mem_mb` less free, and
+/// `gpus` GPUs held back (see [[HostView.hold_back_gpus]]).
+pub fn HostView.hold_back(mut h: HostView, cpus: u32, gpus: u32, mem_mb: u64) {
+    h.used = h.used.saturating_add(cpus)
+    h.mem_free_mb = h.mem_free_mb.saturating_sub(mem_mb)
+    h.hold_back_gpus(gpus)
+}
+
+/// Keep `n` GPUs for waiting jobs: no new job starts on them. Idle ones first, biggest first (so a
+/// waiting job that needs a big GPU keeps it); then the ones our shared jobs use least, which drain
+/// as those jobs end instead of taking on new ones, so a job that needs a whole GPU gets one even
+/// while shared jobs keep coming.
+pub fn HostView.hold_back_gpus(mut h: HostView, n: u32) {
+    for _ in 0..n {
+        let best: Option<u64> = .None
+        for i in 0..h.gpus.len() {
+            if !h.gpus[i].open { continue }
+            if best is .Some(b) && !held_before(h.gpus[i], h.gpus[b]) { continue }
+            best = .Some(i)
+        }
+        let .Some(b) = best else { return }
+        h.gpus[b].free = false
+        h.gpus[b].open = false
+    }
+}
+
+/// Is `a` held back before `b`? On a tie the earlier one goes first.
+fn held_before(a: GpuView, b: GpuView) -> bool {
+    if a.free != b.free { return a.free }
+    if a.free && a.mem_mb != b.mem_mb { return a.mem_mb > b.mem_mb }
+    a.share_used < b.share_used
+}
+
+pub fn HostView.matches(h: HostView, d: Demand) -> bool {
+    for t in d.require { if !h.tags.contains(t) { return false } }
+    let .Some(own) = h.opt_in else { return true }
+    for t in d.require { if own.contains(t) { return true } }
+    false
+}
+
+priv fn HostView.mem_could_fit(h: HostView, mb: u64) -> bool {
+    !h.probed || h.mem_total_mb == 0 || h.mem_total_mb >= mb
+}
+
+priv fn HostView.gpus_could_fit(h: HostView, d: Demand) -> bool {
+    if !h.probed { return true }
+    if d.gpu_share is .Some(_) {
+        for g in h.gpus { if g.suits(d) { return true } }
+        return false
+    }
+    gpus_suiting(h.gpus, d, false) >= d.gpus
+}
+
+/// Room on its GPUs for the job right now.
+priv fn HostView.gpus_have_room(h: HostView, d: Demand) -> bool {
+    if d.gpu_share is .Some(share) {
+        for g in h.gpus { if g.share_fits(d, share) { return true } }
+        return false
+    }
+    gpus_suiting(h.gpus, d, true) >= d.gpus
+}
+
+/// Could this host ever run the job (ignoring current load and state)?
+pub fn HostView.could_fit(h: HostView, d: Demand) -> bool {
+    h.matches(d) && h.capacity() >= std.num.max(d.cpus, 1) && h.mem_could_fit(d.mem_mb) && h.gpus_could_fit(d)
+}
+
+/// Does the job fit right now?
+priv fn HostView.has_room(h: HostView, d: Demand) -> bool {
+    h.schedulable && h.matches(d) && h.free() >= std.num.max(d.cpus, 1) && h.mem_free_mb >= d.mem_mb
+        && h.gpus_have_room(d)
+}
+
+priv fn HostView.score(h: HostView, cpus: u32) -> f64 {
+    (h.used.to_u64() + h.external.to_u64() + cpus.to_u64()).to_f64() / std.num.max(h.capacity(), 1).to_f64()
+}
+
+/// Least CPU pressure (`some avg10`, in percent) that confirms a load above the core count is tasks
+/// waiting for a CPU. Load also counts tasks stuck on disk or network I/O (a hung NFS mount can push
+/// it to 50 on an idle CPU); those leave the pressure near 0. A host with all its cores busy and a
+/// short run queue sits around 5-15%; one with twice as many runnable tasks as cores is near 100%.
+pub const OVERLOAD_PRESSURE: f64 = 20.0
+
+/// Is a host oversubscribed: more runnable tasks than cores?
+///
+/// True when the 1-minute load is above the core count and, where the kernel reports CPU pressure
+/// (Linux PSI; not WSL1 or Windows), the pressure is at least [[OVERLOAD_PRESSURE]]. Without a load
+/// average (Windows) it is never overloaded; busy cores are all lb has there.
+///
+/// It doesn't flap: load1 is a one-minute moving average, so it crosses the core count slowly and
+/// takes a minute or more to fall back under it once the excess work ends, which is the settling time
+/// we want. Near the threshold the cores are all busy anyway, so busy-core accounting already leaves
+/// no free slots and it doesn't matter which side of it the load is. Pressure alone is not used as a
+/// trigger: its 10-second average swings with every burst, as often as the probe runs.
+pub fn overloaded(cores: u32, load1: Option<f64>, cpu_pressure: Option<f64>) -> bool {
+    let .Some(l) = load1 else { return false }
+    if !(l > cores.to_f64()) { return false }
+    let .Some(p) = cpu_pressure else { return true }
+    p >= OVERLOAD_PRESSURE
+}
+
+/// Busy cores that aren't ours: probed busy minus our running cpus, rounded down (so fractional noise
+/// is ignored) and never below zero.
+pub fn external_cores(probed_busy: f64, ours: u32) -> u32 {
+    // `to_u32` drops the fraction, turns NaN into 0 and stops at the largest u32, like Rust's `as`.
+    (probed_busy - ours.to_f64()).to_u32()
+}
+
+/// RAM a new job can count on: the probed free memory minus the memory promised to our jobs that the
+/// probe doesn't show yet.
+///
+/// A probe sees the memory of the jobs that were running while it ran, but a job that just started
+/// hasn't allocated much yet, and probes are up to `probe_interval_secs` old. So the daemon keeps each
+/// `--mem` job's amount as *unsettled* until a probe that began at least a settle time after the job
+/// started has finished, and passes their sum here. After that the probe is trusted to include the
+/// job, so its memory isn't counted twice. Memory of jobs that finished since the probe is not given
+/// back early: the next probe shows it free again.
+pub fn mem_free_for_jobs(probed_free_mb: u64, unsettled_mb: u64) -> u64 {
+    probed_free_mb.saturating_sub(unsettled_mb)
+}
+
+/// Is there any configured host that could ever run this job?
+pub fn placeable(hosts: Vec<HostView>, d: Demand) -> bool {
+    for h in hosts { if h.could_fit(d) { return true } }
+    false
+}
+
+/// The largest `f` among the hosts at `at`, and that host's name (the last one on a tie).
+fn most(hosts: Vec<HostView>, at: Vec<u64>, f: HostView -> u64) -> (u64, str) {
+    let n: u64 = 0
+    let name = ""
+    for i in at {
+        let x = f(hosts[i])
+        if x >= n {
+            n = x
+            name = hosts[i].name.clone()
+        }
+    }
+    (n, name)
+}
+
+/// The hosts at `at` that `keep` accepts.
+fn only(hosts: Vec<HostView>, at: Vec<u64>, keep: HostView -> bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in at { if keep(hosts[i]) { out.push(i) } }
+    out
+}
+
+/// The most memory on a GPU of `h` that suits `d`.
+fn biggest_gpu(h: HostView, d: Demand) -> u64 {
+    let mb: u64 = 0
+    for g in h.gpus { if g.suits(d) { mb = std.num.max(mb, g.mem_mb) } }
+    mb
+}
+
+/// Why no host could ever run this job, naming the first requirement that rules out every host and
+/// the closest any host comes to it.
+pub fn unplaceable_reason(hosts: Vec<HostView>, d: Demand) -> str {
+    let cpus = std.num.max(d.cpus, 1)
+    let left: Vec<u64> = []
+    for i in 0..hosts.len() { if hosts[i].matches(d) { left.push(i) } }
+    if left.is_empty() { return "no configured host has tags ${lb.debug_list(d.require)}" }
+    let what = if d.require.is_empty() { "no host" } else { "no host with tags ${lb.debug_list(d.require)}" }
+    let before = left.clone()
+    left = only(hosts, before) { h => h.capacity() >= cpus }
+    if left.is_empty() {
+        let (n, host) = most(hosts, before) { h => h.capacity().to_u64() }
+        return "$what has $cpus slot(s) (the most is $n on $host)"
+    }
+    before = left.clone()
+    left = only(hosts, before) { h => h.mem_could_fit(d.mem_mb) }
+    if left.is_empty() {
+        let (mb, host) = most(hosts, before) { h => h.mem_total_mb }
+        return "$what has ${fmt_mb(d.mem_mb)} of RAM (the most is ${fmt_mb(mb)} on $host)"
+    }
+    before = left.clone()
+    left = only(hosts, before) { h => h.gpus_could_fit(d) }
+    if !left.is_empty() { return "a host could run it" }
+    let kind = if d.gpu_vendor() is .Some(v) { "${v.name()} GPU" } else { "GPU" }
+    let any_size = Demand { gpu_mem_mb: 0, ..d.clone() }
+    let shared = d.gpu_share is .Some(_)
+    if d.gpu_mem_mb > 0 && !only(hosts, before, { h => h.gpus_could_fit(any_size) }).is_empty() {
+        let (mb, host) = most(hosts, before) { h => biggest_gpu(h, any_size) }
+        let biggest = if mb == 0 { "none has a GPU" } else { "the biggest GPU is ${fmt_mb(mb)} on $host" }
+        let size = fmt_mb(d.gpu_mem_mb)
+        if shared { return "$what has a $kind with $size of memory ($biggest)" }
+        return "$what has ${d.gpus} $kind(s) with $size of memory each ($biggest)"
+    }
+    if shared { return "$what has a $kind" }
+    let (n, host) = most(hosts, before) { h => gpus_suiting(h.gpus, any_size, false).to_u64() }
+    "$what has ${d.gpus} $kind(s) (the most is $n on $host)"
+}
+
+/// `512M`, `4G`, `1.5G`.
+pub fn fmt_mb(mb: u64) -> str {
+    if mb < 1024 { return "${mb}M" }
+    if mb % 1024 == 0 { return "${mb / 1024}G" }
+    "${std.text.fmt_f64_fixed_ties_even(mb.to_f64() / 1024.0, 1)}G"
+}
+
+/// Pick the host for one job, or `.None` if it has to wait.
+pub fn pick(hosts: Vec<HostView>, d: Demand) -> Option<u64> {
+    if best_host(hosts, d, d.avoid) is .Some(i) { return .Some(i) }
+    // Only fall back to an avoided host if no other host could ever take it.
+    for h in hosts { if !d.avoid.contains(h.name) && h.could_fit(d) { return .None } }
+    best_host(hosts, d, [])
+}
+
+/// The best host with room for the job now, leaving out the ones named in `avoid`.
+fn best_host(hosts: Vec<HostView>, d: Demand, avoid: Vec<str>) -> Option<u64> {
+    let cpus = std.num.max(d.cpus, 1)
+    let best: Option<u64> = .None
+    for i in 0..hosts.len() {
+        if !hosts[i].has_room(d) || avoid.contains(hosts[i].name) { continue }
+        if best is .Some(b) && !better(hosts[i], hosts[b], cpus) { continue }
+        best = .Some(i)
+    }
+    best
+}
+
+/// Is `a` a better place than `b` for a job with `cpus`: not a fallback host, then least loaded, then
+/// biggest, then by name? On a tie the earlier host keeps the job.
+fn better(a: HostView, b: HostView, cpus: u32) -> bool {
+    if a.fallback != b.fallback { return b.fallback }
+    let sa = a.score(cpus)
+    let sb = b.score(cpus)
+    if sa != sb { return sa < sb }
+    if a.capacity() != b.capacity() { return a.capacity() > b.capacity() }
+    a.name < b.name
+}
