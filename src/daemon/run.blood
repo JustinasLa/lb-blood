@@ -485,15 +485,17 @@ fn worker_life(d: Daemon, hi: u64, wid: u64, mux: u64, move first: Option<Assign
             } else {
                 stream_jobs(d, hi, wid, mut s, prelude, ready, next, mut warming, bell)
             }
-            d.kid_ended(s)
             if let_go {
+                d.kid_ended(s)
                 // A local shell is not killed: its next write fails, so it frees the locks it holds and
                 // exits before the command starts, and a clone it is in the middle of finishes into the
                 // host's cache for the rerun. Over ssh, killing the client is what closes the session
                 // there.
                 lb.worker.Session.let_go(move s, cfg.ssh_dest() is .Some(_))
             } else {
+                // Still to be killed if the daemon exits meanwhile.
                 s.finish(WORKER_EXIT)
+                d.kid_ended(s)
                 lb.worker.Session.end(move s)
             }
         }

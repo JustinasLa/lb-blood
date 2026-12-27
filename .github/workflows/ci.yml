@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Install Blood
-        run: .github/install-blood.sh linux-x86_64 e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94
+        run: .github/install-blood.sh
       - name: Fetch packages
         run: blood pkg fetch
       - name: check
@@ -36,3 +36,4 @@ jobs:
         run: |
           python3 tests/init.py ./lb
           python3 tests/restart.py ./lb
+          python3 tests/integration.py ./lb
