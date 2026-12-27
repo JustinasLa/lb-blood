@@ -551,7 +551,7 @@ fn find_mode(d: Daemon, hi: u64, mux: u64, cfg: lb.config.HostConfig, prelude: s
     let mode: Mode = .Oneshot
     if found is .Unreachable(_) { return move found }
     if found is .Stream(l, _) { mode = .Stream(l) }
-    std.Log.log(.Info, "daemon", "session mode", [.Str("host", cfg.name), .Str("mode", mode.name())])
+    std.Log.log(.Info, "daemon", "session mode", [.Str("host", cfg.name), .Str("mode", lb.debug_str(mode.name()))])
     d.inner.with({ mut inner => inner.hosts[hi].mode = .Some(mode) })
     move found
 }

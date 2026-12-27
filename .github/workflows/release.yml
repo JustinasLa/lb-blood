@@ -137,6 +137,13 @@ jobs:
           # a custom dir
           LB_BASE_URL=http://127.0.0.1:8000 LB_INSTALL_DIR="$HOME/bin" sh install.sh
           "$HOME/bin/lb" --version
+      - name: lb talks to a daemon
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/daemon" && echo '[]' > "$RUNNER_TEMP/daemon/hosts"
+          python3 -m http.server 8001 --bind 127.0.0.1 --directory "$RUNNER_TEMP/daemon" >/dev/null 2>&1 &
+          for _ in $(seq 50); do curl -fs http://127.0.0.1:8001/hosts >/dev/null && break; sleep 0.2; done
+          test "$("$RUNNER_TEMP/home/bin/lb" --url http://127.0.0.1:8001 --json hosts)" = '[]'
       - name: install.sh refuses a bad checksum
         shell: bash
         run: |

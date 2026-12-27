@@ -372,32 +372,30 @@ def how():
     return "\n".join(out)
 
 
-# ---------------------------------------------------------------- terminal (output recorded with loadbearer)
+# ---------------------------------------------------------------- terminal (recorded output, a few columns and lines left out)
 TERM = r"""$ lb hosts
-HOST     STATUS  OS       CORES  SLOTS  USED  FREE  BUSY  MEM_FREE  GPU                         NOTE
-server   online  linux    8      8(-1)  0     7     0.2   20.4G     -
-pc       online  windows  16     16     0     15    1.9   5.3G      1/1 RTX 2070 SUPER 8G       1 core busy with other work
-laptop   online  windows  22     22     0     22    0.9   17.7G     1/1 RTX 4050 Laptop GPU 6G
-colab    online  linux    2      2      0     2     0.1   11.4G     1/1 Tesla T4 15G            only for --requires colab
+HOST    STATUS  OS       CORES  SLOTS  USED  FREE  BUSY  MEM_FREE   GPU                                NOTE
+wsl     online  linux    22     22     0     16    6.9   11.9G/15G  -                                  6 cores busy with other work
+laptop  online  windows  22     22     0     22    0.2   7.2G/31G   1/1 nvidia RTX 4050 Laptop GPU 6G
 
 $ lb shard -n 24 -- 'sleep 2; echo "simulated part $LB_SHARD/$LB_SHARDS"'
 lb: 24 shards
-[shard 4@server] simulated part 4/24
-[shard 2@pc] simulated part 2/24
+[shard 22@wsl] simulated part 22/24
+[shard 23@wsl] simulated part 23/24
 [shard 0@laptop] simulated part 0/24
 …
-24/24 succeeded; per host: laptop=12 pc=8 server=4
+24/24 succeeded; per host: laptop=22 wsl=2
 
 $ lb shard --auto --gpus 1 -- 'nvidia-smi --query-gpu=name --format=csv,noheader'
-lb: 2 shards
-[shard 1@pc] NVIDIA GeForce RTX 2070 SUPER
+lb: 1 shards
 [shard 0@laptop] NVIDIA GeForce RTX 4050 Laptop GPU
-2/2 succeeded; per host: laptop=1 pc=1
+1/1 succeeded; per host: laptop=1
 
-$ lb run --requires colab --gpus 1 -- 'python3 -c "import torch; …"'
-lb: job 321e2fda running on colab
-Tesla T4: 19.2 TFLOPS fp16
-lb: job 321e2fda on colab: succeeded (exit 0, 12.0s)"""
+$ lb run --here --requires wsl -- 'blood test src'
+lb: sending working tree as snapshot 3f6c0f10ad2c (548.9 KB)
+lb: job 5a593feb running on wsl
+ok listed=0 picked=221 executed=221 passed=221 failed=0 skipped=1 refused=0
+lb: job 5a593feb on wsl: succeeded (exit 0, 14.2s)"""
 
 
 def colorize(line):
@@ -413,7 +411,7 @@ def colorize(line):
         return f'<tspan fill="{ROSE}">{esc(tag)}]</tspan> <tspan fill="{BODY}">{esc(rest)}</tspan>'
     e = e.replace("online", f'<tspan fill="{BLOOD_TEXT}">online</tspan>')
     e = e.replace("only for --requires colab", f'<tspan fill="{DIM}">only for --requires colab</tspan>')
-    for busy in ("1 core busy with other work", "2 cores busy with other work"):
+    for busy in ("1 core busy with other work", "6 cores busy with other work"):
         e = e.replace(busy, f'<tspan fill="{AMBER}">{busy}</tspan>')
     return f'<tspan fill="{BODY}">{e}</tspan>'
 
