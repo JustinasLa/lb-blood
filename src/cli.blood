@@ -262,7 +262,7 @@ pub fn man_page() -> str { lb.man.root_page() }
 /// Write `lb.1` and one `lb-<command>.1` page per visible subcommand into `dir`.
 pub fn man_pages_to(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(dir)?
-    for (name, text) in lb.man.all_pages() { std.sys.Fs.write(join_path(dir, name), std.bytes.of_str(text))? }
+    for (name, text) in lb.man.all_pages() { lb.util.write_file(join_path(dir, name), text, 0o666)? }
 }
 
 @derive(std.Json)
@@ -320,7 +320,7 @@ fn colab(ctx: Ctx, m: lb.clap.Matches) -> i32 needs { std.sys.Env, std.sys.Fs, s
         _ => {
             let output = m.str("output") ?? ""
             if !lb.config.is_safe_name(name) { fail Fail.new(lb.cli.exit.USAGE, "bad host name ${lb.debug_str(name)}") }
-            try { std.sys.Fs.write(output, std.bytes.of_str(lb.colab.notebook_json(name)))? } catch {
+            try { lb.util.write_file(output, lb.colab.notebook_json(name), 0o666)? } catch {
                 e => fail Fail.new(lb.cli.exit.FAILED, "cannot write $output: ${lb.util.io_text(e)}")
             }
             if ctx.json { print_json(NotebookOut { notebook: output }) } else { println("wrote $output") }
