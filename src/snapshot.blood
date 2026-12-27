@@ -48,19 +48,21 @@ pub fn is_commit_id(s: str) -> bool {
 /// Runs `git -C dir ARGS` with `env` added to ours and `input` on its stdin (none when empty), and
 /// gives its stdout.
 fn git(dir: str, args: Vec<str>, env: Vec<(str, str)>, input: str) -> Vec<u8> needs { std.sys.Env, std.sys.Process } fails { lb.Fail } {
+    if env.is_empty() { return git_in(dir, args, .None, input)? }
+    let vars: Vec<str> = []
+    for e in env { vars.push("${e.0}=${e.1}") }
+    for v in std.sys.Env.vars() {
+        let ours = false
+        for e in env { if e.0 == v.0 { ours = true } }
+        if !ours { vars.push("${v.0}=${v.1}") }
+    }
+    git_in(dir, args, .Some(move vars), input)?
+}
+
+fn git_in(dir: str, args: Vec<str>, move env: Option<Vec<str>>, input: str) -> Vec<u8> needs { std.sys.Process } fails { lb.Fail } {
     let all: Vec<str> = ["-C", dir.clone()]
     for a in args { all.push(a.clone()) }
-    let cmd = std.sys.Command { args: move all, ..std.sys.command("git") }
-    if !env.is_empty() {
-        let vars: Vec<str> = []
-        for e in env { vars.push("${e.0}=${e.1}") }
-        for v in std.sys.Env.vars() {
-            let ours = false
-            for e in env { if e.0 == v.0 { ours = true } }
-            if !ours { vars.push("${v.0}=${v.1}") }
-        }
-        cmd.env = .Some(move vars)
-    }
+    let cmd = std.sys.Command { args: move all, env, ..std.sys.command("git") }
     let out = std.bytes.Bytes.new()
     let err = std.bytes.Bytes.new()
     let status = try { run(cmd, input, mut out, mut err)? } catch {
@@ -150,9 +152,9 @@ fn write_tree(top: str, real_index: str, index: str) -> str needs { std.sys.Env,
 /// only the objects not in `base`'s tree are packed. `--window=0` + `pack.compression=1` skips
 /// expensive cross-file delta search and makes every packed object standalone (no `--fix-thin`
 /// needed).
-pub fn pack(top: str, commit: str, base: Option<str>) -> Vec<u8> needs { std.sys.Env, std.sys.Process } fails { lb.Fail } {
+pub fn pack(top: str, commit: str, base: Option<str>) -> Vec<u8> needs { std.sys.Process } fails { lb.Fail } {
     let revs = if base is .Some(b) { "$commit\n^$b^{tree}\n" } else { "$commit\n" }
-    let pack = git(top, ["-c", "pack.compression=1", "pack-objects", "--stdout", "-q", "--revs", "--window=0"], [], revs)?
+    let pack = git_in(top, ["-c", "pack.compression=1", "pack-objects", "--stdout", "-q", "--revs", "--window=0"], .None, revs)?
     if pack.len() > MAX_SNAPSHOT {
         fail lb.Fail.new("the snapshot is ${pack.len() >> 20} MB compressed, over the ${MAX_SNAPSHOT >> 20} MB limit for --here.\nFix: add large files to .gitignore, or commit and push them and use --repo URL --rev REV.")
     }

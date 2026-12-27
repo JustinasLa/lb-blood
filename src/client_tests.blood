@@ -1,0 +1,164 @@
+namespace lb.client
+
+test "warns only on another build" {
+    assert version_warning(lb.version.SEMVER, lb.version.Build.from_header(lb.version.build())) is .None
+    let w = version_warning("0.0.1", .Unknown) ?? ""
+    assert w.contains("daemon is 0.0.1,") && w.contains("lb is ${lb.version.version()}:") && w.contains("`lb restart`")
+    // Same version, another commit.
+    let w = version_warning(lb.version.SEMVER, .Known { commit: "0000000" })
+    assert w.is_some() == lb.version.build().is_some()
+    if w is .Some(w) { assert w.contains("daemon is ${lb.version.SEMVER} (0000000)") }
+}
+
+// The rest isn't in the original. The texts are what the original lb printed for the same replies.
+
+/// Read one request from the next connection (its head, and `body` bytes more), answer it with
+/// `pieces`, which `|` divides, one after the other and hang up. Answers what was asked.
+fn serve_once(l: std.os.Fd, pieces: str, body: u64) -> str needs { std.sys.Net, std.sys.Clock } {
+    let rx = std.bytes.Bytes.new()
+    try {
+        let s = std.sys.Net.accept(l)?
+        defer std.sys.Net.close_quiet(move s)
+        loop {
+            let at = std.text.from_utf8_lossy(rx).find("\r\n\r\n") ?? 1_000_000_000
+            if rx.len() >= at + 4 + body || std.sys.Net.recv(s, mut rx)? == 0 { break }
+        }
+        for p in pieces.split("|") {
+            std.sys.Net.send(s, p)?
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+    } catch { std.sys.IoError { kind, .. } => rx.push_str(" [${kind.message()}]") }
+    std.text.from_utf8_lossy(rx)
+}
+
+/// What `f` answers with a client of a daemon that gives one reply, and what that daemon was asked.
+fn against(pieces: str, body: u64, f: |Client| -> str) -> (str, str) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move l)
+    let c = Client.new("http://127.0.0.1:${std.sys.Net.local_port(l)?}/", .Some("s3cret"))
+    c.quiet_version_warning()
+    scope {
+        let daemon = fork { serve_once(l, pieces, body) }
+        let got = f(c)
+        let asked = std.tasks.Task.join_ok(move daemon)
+        (got.replace(c.base(), "BASE"), asked.replace(c.base()[7..], "HOST"))
+    }
+}
+
+fn jobs_text(c: Client) -> str needs { Http } {
+    match try c.jobs() {
+        .Ok(jobs) => "${jobs.len()} jobs"
+        .Err(e) => "$e"
+    }
+}
+
+test "replies, whole and broken" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (want, reply) in [
+            ("0 jobs", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]"),
+            ("0 jobs", "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200| OK\r\n\r|\n[|]"),
+            ("0 jobs", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n|1|\r\n[\r|\n1\r\n]\r\n0\r\n|\r\n"),
+            ("request to BASE failed: connection closed before message completed", ""),
+            ("request to BASE failed: invalid HTTP version parsed", "garbage\r\n\r\n"),
+            ("bad response from daemon: error decoding response body for url (BASE/jobs)", "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nnot json"),
+            ("bad response from daemon: error decoding response body for url (BASE/jobs)", "HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n[]"),
+            ("bad response from daemon: error decoding response body for url (BASE/jobs)", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n[]\r\nzz\r\n"),
+            ("daemon error 500 http: ${"ą".repeat(300)}", "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 800\r\n\r\n|${"ą".repeat(400)}"),
+            (
+                "daemon error 401 unauthorized: bad token\nFix: pass --token or set LB_TOKEN to the daemon's token.",
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 43\r\n\r\n{\"error\":\"bad token\",\"code\":\"unauthorized\"}",
+            ),
+        ] {
+            let (got, asked) = against(reply, 0, jobs_text)?
+            assert got == want
+            assert asked == "GET /jobs HTTP/1.1\r\nHost: HOST\r\nUser-Agent: blood\r\nAccept: */*\r\nConnection: close\r\nauthorization: Bearer s3cret\r\n\r\n"
+        }
+    }
+}
+
+fn log_text(c: Client) -> str needs { Http } {
+    match try c.log("7", 5) {
+        .Ok(l) => "${std.text.from_utf8_lossy(l.data)} ${l.next_offset} ${l.done} ${l.state ?? "-"} ${l.host ?? "-"}"
+        .Err(e) => "$e"
+    }
+}
+
+test "a log comes with its headers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (got, asked) = against("HTTP/1.1 200 OK\r\nX-Lb-Next-Offset: 9\r\nx-lb-done: true\r\nx-lb-state: succeeded\r\nx-lb-host: a\r\nContent-Length: 4\r\n\r\nabcd", 0, log_text)?
+        assert got == "abcd 9 true succeeded a"
+        assert asked.starts_with("GET /jobs/7/log?offset=5&wait_ms=0 HTTP/1.1\r\n")
+        assert against("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", 0, log_text)?.0 == " 5 false - -"
+        assert against("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabcd", 0, log_text)?.0
+            == "reading log: error decoding response body for url (BASE/jobs/7/log?offset=5&wait_ms=0)"
+    }
+}
+
+fn save_text(c: Client, to: str) -> str needs { Http } { if (try c.out_to_file("7", to)) is .Ok(b) { "$b" } else { "broken" } }
+
+fn unit_text(r: Result<(), ClientError>) -> str { if r is .Err(e) { "$e" } else { "ok" } }
+
+test "a file is sent and saved as it is" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("lb-client", { dir =>
+            let (from, to) = ("$dir/pack", "$dir/out")
+            let data = "0123456789".repeat(70_000)
+            std.sys.write_text(from, data)?
+            let (got, asked) = against("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", data.len(),
+                { c => unit_text(try c.upload_snapshot_file("abc", from, .Some("b1"), .Some("s"))) })?
+            assert got == "ok"
+            assert asked.starts_with("PUT /snapshots/abc?base=b1&scope=s HTTP/1.1\r\n") && asked.contains("content-type: application/octet-stream\r\nContent-Length: 700000\r\n\r\n0123")
+            assert asked.ends_with(data)
+
+            // Refused before all of it was sent: the answer counts, not the broken pipe.
+            std.sys.write_text(from, data.repeat(40))?
+            let (got, _) = against("HTTP/1.1 409 Conflict\r\nContent-Length: 27\r\n\r\n{\"error\":\"no\",\"code\":\"base\"}", 0,
+                { c => unit_text(try c.upload_snapshot_file("abc", from, .None, .None)) })?
+            assert got.starts_with("daemon error 409 ")
+            let (got, _) = against("", 0, { c =>
+                let _ = try c.jobs()
+                unit_text(try c.upload_snapshot_file("abc", "$dir/none", .None, .None))
+            })?
+            assert got == "cannot read $dir/none: No such file or directory (os error 2)"
+
+            assert against("HTTP/1.1 200 OK\r\nContent-Length: 700000\r\n\r\n|$data", 0, { c => save_text(c, to) })?.0 == "true"
+            assert std.sys.Fs.read_text(to)? == data
+            // Broken off: nothing is left behind. None there: the file isn't touched.
+            assert against("HTTP/1.1 200 OK\r\nContent-Length: 700001\r\n\r\n|$data", 0, { c => save_text(c, to) })?.0 == "broken"
+            assert !std.sys.Fs.exists(to)?
+            std.sys.write_text(to, "old")?
+            assert against("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n", 0, { c => save_text(c, to) })?.0 == "false"
+            assert std.sys.Fs.read_text(to)? == "old"
+        })?
+    }
+}
+
+test "no daemon, and addresses that are none" {
+    provide { std.sys.Host } {
+        // Bound and closed again: nothing listens there.
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        let port = try std.sys.Net.local_port(l)
+        std.sys.Net.close_quiet(move l)
+        let url = "http://127.0.0.1:${port?}"
+        let c = Client.new("$url//", .Some(""))
+        assert c.base() == url
+        assert jobs_text(c) == "cannot reach the loadbearer daemon at $url (Connection refused (os error 111)).\nFix: start it with `systemctl --user start loadbearer` (or run `lb serve`), then check `lb doctor`."
+        // No waiting for it to come back.
+        let t = std.time.Timer.start()
+        let c = c.with_reconnect(std.time.seconds(0))
+        assert (try c.wait("1")) is .Err(.Unreachable { .. })
+        assert t.elapsed_ms() < 2000
+        for (url, why) in [
+            ("foo", "relative URL without a base"),
+            ("127.0.0.1:1", "relative URL without a base"),
+            ("ftp://127.0.0.1", "URL scheme is not allowed"),
+            ("http://127.0.0.1:99999", "invalid port number"),
+        ] { assert jobs_text(Client.new(url, .None)) == "request to $url failed: $why" }
+        assert jobs_text(Client.new(url, .Some("a\nb"))) == "request to $url failed: failed to parse header value"
+    }
+}
+
+test "characters no URL may have are percent-encoded" {
+    assert quoted("/jobs/a?wait_ms=5") == "/jobs/a?wait_ms=5"
+    assert quoted("/hosts/my pc é%20/drain") == "/hosts/my%20pc%20%C3%A9%20/drain"
+}

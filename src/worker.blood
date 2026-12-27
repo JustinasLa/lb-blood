@@ -1,0 +1,254 @@
+/// One worker session: a long-lived shell on a host (see [[lb.script]]) with its output split into
+/// job output and markers. Only markers with the session's nonce count: anything else is the job's
+/// output.
+namespace lb.worker
+
+/// Most of the transport's stderr we keep (the tail explains a lost connection).
+const STDERR_KEEP: u64 = 16 * 1024
+/// Longest partial line held back in case it turns out to be a marker (a marker line of `--out` data
+/// is about [[lb.script.OUT_LINE]] long).
+const MARKER_HOLD: u64 = 64 * 1024
+/// Longest a write to the worker may take.
+const SEND_TIMEOUT: u64 = 60_000_000_000
+/// How long [[Session.exit_code]] waits for the transport to exit.
+const EXIT_WAIT: u64 = 5_000_000_000
+
+/// What a worker sent, in order.
+@derive(Eq, Show)
+pub enum Ev {
+    /// Output for the job that is running.
+    Out(Vec<u8>)
+    Marker(lb.script.Marker)
+    /// The session's stdout closed: the worker is gone.
+    Eof
+}
+
+/// A running transport (`sh` or `ssh`). End it with [[Session.end]] or [[Session.let_go]].
+pub struct Session {
+    priv child: std.sys.IoChild
+    priv prefix: Vec<u8>
+    priv pending: std.bytes.Bytes
+    priv events: std.VecDeque<Ev>
+    priv err: std.bytes.Bytes
+    priv eof: bool
+    priv exit: Option<std.sys.Exit>
+}
+
+/// Start `cmd`, a worker whose script was made with this `nonce`.
+pub fn Session.spawn(cmd: std.sys.Command, nonce: str) -> Session needs { std.sys.Process } fails { std.sys.IoError } {
+    // Only the transport itself is ever killed, not what runs under it: a job survives its session.
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { own_group: false, ..std.sys.SpawnOptions.piped() })?
+    Session {
+        child
+        prefix: lb.script.marker_prefix(nonce)
+        pending: std.bytes.Bytes.new()
+        events: std.VecDeque.new()
+        err: std.bytes.Bytes.new()
+        eof: false
+        exit: .None
+    }
+}
+
+/// Write text to the worker's stdin.
+pub fn Session.send(mut s: Session, text: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let owned = std.bytes.of_str(text)
+    let bytes = owned.view_of()
+    let end = std.sys.Clock.now() + SEND_TIMEOUT
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n: u64 = try { s.child.write_some(bytes[at..])? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => 0
+            e => fail e
+        }
+        at += n
+        if n == 0 {
+            if std.sys.Clock.now() > end { fail std.sys.io(.TimedOut, "") }
+            // The pipe is full. Keep taking the worker's output meanwhile, so neither side waits
+            // for the other.
+            if s.eof { std.time.sleep(std.time.millis(1)) } else { s.pump(1_000_000) }
+        }
+    }
+}
+
+/// Close stdin: the worker finishes what it has and exits.
+pub fn Session.close_stdin(mut s: Session) needs { std.sys.Process } { s.child.close_stdin() }
+
+/// Read once from the worker, waiting up to `ns`, and queue what it sent.
+fn Session.pump(mut s: Session, ns: u64) {
+    let chunk = std.bytes.Bytes.new()
+    let n: u64 = try { s.child.read_stdout_within(mut chunk, ns)? } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return
+        // A read error ends the stream like a clean close does.
+        std.sys.IoError { .. } => 0
+    }
+    s.pending.push_bytes(chunk.view_of())
+    s.eof = n == 0
+    split_events(mut s.pending, s.eof, mut s.events, s.prefix)
+    if s.eof { s.events.push_back(.Eof) }
+}
+
+/// The next thing the worker sent, or `.None` when `ns` pass without anything. Keeps returning
+/// `Eof` once it is gone.
+pub fn Session.next(mut s: Session, ns: u64) -> Option<Ev> needs { std.sys.Process, std.sys.Clock } {
+    let end = std.sys.Clock.now() + ns
+    loop {
+        if s.events.pop_front() is .Some(ev) { return .Some(ev) }
+        if s.eof { return .Some(.Eof) }
+        let now = std.sys.Clock.now()
+        s.pump(if end > now { end - now } else { 0 })
+        if s.events.is_empty() && std.sys.Clock.now() >= end { return .None }
+    }
+}
+
+/// Whether the worker is gone, dropping what it sent.
+pub fn Session.is_over(mut s: Session) -> bool needs { std.sys.Process, std.sys.Clock } {
+    loop {
+        match s.next(0) {
+            .Some(.Eof) => return true
+            .Some(_) => {}
+            .None => return false
+        }
+    }
+}
+
+/// Wait for a marker, dropping any output on the way. `.None` on timeout or when the worker is gone.
+pub fn Session.wait_marker(mut s: Session, ns: u64) -> Option<lb.script.Marker> needs { std.sys.Process, std.sys.Clock } {
+    let end = std.sys.Clock.now() + ns
+    loop {
+        let now = std.sys.Clock.now()
+        match s.next(if end > now { end - now } else { 0 }) {
+            .Some(.Marker(m)) => return .Some(m)
+            .Some(.Out(_)) => {}
+            .Some(.Eof) | .None => return .None
+        }
+    }
+}
+
+/// The transport's exit code, if it has exited (or does so shortly).
+pub fn Session.exit_code(mut s: Session) -> Option<i32> {
+    s.drain_err(0)
+    if s.exit is .None { s.exit = s.child.wait_within(EXIT_WAIT) ?? .None }
+    if s.exit is .Some(.Code(c)) { .Some(c.to_i32()) } else { .None }
+}
+
+/// Take what the transport wrote to stderr so far, waiting up to `ns` for more.
+fn Session.drain_err(mut s: Session, ns: u64) {
+    let wait = ns
+    loop {
+        let n = s.child.read_stderr_within(mut s.err, wait) ?? 0
+        if n == 0 { break }
+        if s.err.len() > 2 * STDERR_KEEP { s.err.consume(s.err.len() - STDERR_KEEP) }
+        wait = 0
+    }
+}
+
+/// The tail of what the transport wrote to stderr.
+pub fn Session.stderr(mut s: Session) -> str {
+    s.drain_err(0)
+    std.text.from_utf8_lossy(s.err.view_of())
+}
+
+/// Send the file at `path` to a worker that reads it with `head -c`: its length line, then the data as
+/// base64 lines (see [[lb.script.data_lines]]). A file that is gone (swept or never uploaded) becomes
+/// "no data", which fails the job's setup.
+pub fn Session.send_file(mut s: Session, path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let sent = lb.transport.send_file(mut s.child, path, 48 * lb.script.DATA_LINE,
+        { n => "${lb.script.data_len(n)}\n" }, { b => lb.script.data_lines(b) })?
+    if !sent { s.send("0\n")? }
+}
+
+/// The transport's process id.
+pub fn Session.pid(s: Session) -> u64 { s.child.pid().to_u64() }
+
+/// Kill the transport but keep the session: what it sent before can still be read.
+pub fn Session.kill(s: Session) needs { std.sys.Process } { std.sys.Process.kill(s.pid(), 9) ?? () }
+
+/// Close its stdin and give the worker up to `ns` to finish what it has and exit.
+pub fn Session.finish(mut s: Session, ns: u64) needs { std.sys.Process, std.sys.Clock } {
+    s.close_stdin()
+    let end = std.sys.Clock.now() + ns
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= end { return }
+        match s.next(end - now) { .Some(.Eof) | .None => return, .Some(_) => {} }
+    }
+}
+
+/// Kill the transport.
+pub fn Session.end(move s: Session) needs { std.sys.Process } {
+    let Session { child, .. } = move s
+    std.sys.IoChild.abort(move child)
+}
+
+/// Stop talking to the worker without killing it: close its stdin and stop reading its output, so
+/// its next write fails (the worker script then releases its locks and exits). What it is doing (a
+/// clone, say) runs to its end. `kill_transport` also kills the transport, as ssh needs: only that
+/// closes the session on the far side.
+pub fn Session.let_go(move s: Session, kill_transport: bool) needs { std.sys.Process } {
+    if kill_transport { Session.end(move s); return }
+    let Session { child, .. } = move s
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let std.sys.IoDetachError { child, .. } = move e
+            std.sys.IoChild.abort(move child)
+        }
+    }
+}
+
+fn push_out(mut evs: std.VecDeque<Ev>, bytes: [u8]) {
+    if bytes.is_empty() { return }
+    match evs.pop_back() {
+        .Some(.Out(o)) => {
+            o.push_bytes(bytes)
+            evs.push_back(.Out(o))
+            return
+        }
+        .Some(last) => evs.push_back(last)
+        .None => {}
+    }
+    evs.push_back(.Out(bytes.to_vec()))
+}
+
+/// Where a marker with this prefix may start in a partial line: the first place where one starts, or
+/// where what is left could still become one.
+fn marker_start(partial: [u8], prefix: [u8]) -> Option<u64> {
+    let from: u64 = 0
+    loop {
+        let p = std.bytes.find_byte(partial, from, partial.len(), lb.script.MARK)
+        if p == partial.len() { return .None }
+        let n = std.num.min(partial.len() - p, prefix.len())
+        if std.bytes.cmp(partial[p..p + n], prefix[..n]) is .Equal { return .Some(p) }
+        from = p + 1
+    }
+}
+
+fn push_line(mut evs: std.VecDeque<Ev>, line: [u8], prefix: [u8]) {
+    let (text, marker) = lb.script.split_marker(line, prefix)
+    push_out(mut evs, text)
+    if marker is .Some(m) { evs.push_back(.Marker(m)) }
+}
+
+/// Move everything that can be decided out of `pending` into `evs`. Partial lines are passed on right
+/// away, except a possible marker at the end. Markers are those that start with `prefix`.
+fn split_events(mut pending: std.bytes.Bytes, eof: bool, mut evs: std.VecDeque<Ev>, prefix: [u8]) {
+    let start: u64 = 0
+    loop {
+        let all = pending.view_of()
+        let nl = std.bytes.find_byte(all, start, all.len(), '\n')
+        if nl == all.len() { break }
+        push_line(mut evs, all[start..nl + 1], prefix)
+        start = nl + 1
+    }
+    let rest = pending.view_of()[start..]
+    let keep = rest.len()
+    if eof {
+        push_line(mut evs, rest, prefix)
+    } else {
+        let p = marker_start(rest, prefix) ?? rest.len()
+        if rest.len() - p > MARKER_HOLD { p = rest.len() }
+        push_out(mut evs, rest[..p])
+        keep = p
+    }
+    pending.consume(start + keep)
+}

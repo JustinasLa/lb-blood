@@ -1,0 +1,91 @@
+/// The daemon's log on stdout, in the format of Rust's `tracing`:
+/// `2026-12-26T23:53:10.237199Z  INFO loadbearer::daemon: host online host=pc cores=8`, in colour on
+/// a terminal. `RUST_LOG` (`debug`, `loadbearer=debug`, `off`) sets the least level, `info` by
+/// default. Code logs through `std.Log`, which does nothing unless [[Out]] is provided.
+namespace lb.log
+
+/// What `RUST_LOG` lets through: the least severity, by [[std.log.Level.severity]] (255: nothing).
+fn least(rust_log: str) -> u8 {
+    let out = std.log.Level.severity(.Info)
+    for part in rust_log.split(",") {
+        // `loadbearer::daemon=debug` counts for all of lb.
+        let eq = std.text.find(part, "=") ?? part.len()
+        let word = if eq < part.len() {
+            if !part.starts_with("loadbearer") && !part.starts_with("lb") { continue }
+            part[eq + 1..].clone()
+        } else { part.clone() }
+        match std.text.ascii_lower_str(word.trim()) {
+            "trace" => out = std.log.Level.severity(.Trace)
+            "debug" => out = std.log.Level.severity(.Debug)
+            "info" => out = std.log.Level.severity(.Info)
+            "warn" => out = std.log.Level.severity(.Warn)
+            "error" => out = std.log.Level.severity(.Error)
+            "off" => out = 255
+            _ => {}
+        }
+    }
+    out
+}
+
+/// RFC 3339 in UTC with microseconds.
+fn stamp(wall_ns: i64) -> str {
+    let us = wall_ns / 1000
+    let t = std.time.utc(std.time.Timestamp { ns: (us - us % 1_000_000) * 1000 })
+    let whole = "$t"
+    // `2026-12-26T23:53:10Z`
+    let out = std.text.strip_suffix(whole, "Z") ?? whole.clone()
+    out.push(".")
+    out.push_u64_pad_start((us % 1_000_000).to_u64(), 6, std.text.Char('0'))
+    out.push("Z")
+    out
+}
+
+fn paint(on: bool, code: str, s: str) -> str { if on { "\u{1b}[${code}m$s\u{1b}[0m" } else { s.clone() } }
+
+fn show(f: std.log.Field) -> (str, str) {
+    match f {
+        .Str(k, v) => ("$k", "$v")
+        .Int(k, v) => ("$k", "$v")
+        .Uint(k, v) => ("$k", "$v")
+        .Float(k, v) => ("$k", "$v")
+        .Bool(k, v) => ("$k", "$v")
+    }
+}
+
+/// One line of the log.
+priv fn line(wall_ns: i64, level: std.log.Level, target: str, msg: str, fields: [std.log.Field], colour: bool) -> str {
+    let (name, code) = match level {
+        .Trace => ("TRACE", "35")
+        .Debug => ("DEBUG", "34")
+        .Info => (" INFO", "32")
+        .Warn => (" WARN", "33")
+        .Error => ("ERROR", "31")
+    }
+    let out = "${paint(colour, "2", stamp(wall_ns))} ${paint(colour, code, name)} "
+    out.push(paint(colour, "2", "loadbearer::${if target.is_empty() { "secretstore::imp" } else { target }}"))
+    out.push("${paint(colour, "2", ":")} $msg")
+    for f in fields {
+        let (k, v) = show(f)
+        out.push(" ${paint(colour, "3", k)}${paint(colour, "2", "=")}$v")
+    }
+    out.push("\n")
+    out
+}
+
+/// `Out(least(RUST_LOG), colour?)`: see [[from_env]].
+pub layer Out(min: u8, colour: bool): std.Log needs { std.sys.Stdio, std.sys.Clock } {
+    fn enabled(level: std.log.Level, _target: str) -> bool { level.severity() >= min }
+    fn emit(level: std.log.Level, target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        std.sys.Stdio.write_out(line(std.time.wall_ns(), level, target, msg, fields, colour)) ?? ()
+    }
+    // lb uses no spans.
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+/// What [[Out]] takes: the least severity and whether to colour.
+pub fn from_env() -> (u8, bool) needs { std.sys.Env, std.sys.Stdio } {
+    (least(std.sys.Env.var("RUST_LOG") ?? ""), std.sys.Stdio.is_tty(1) && std.sys.Env.var_non_empty("NO_COLOR") is .None)
+}

@@ -1,0 +1,180 @@
+namespace lb.transport
+
+fn local() -> lb.config.HostConfig { lb.config.HostConfig { name: "l" } }
+
+/// A child running `script` as a worker would be started.
+fn kid_for(script: str) -> std.sys.IoChild needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let kid = spawn(command(local(), "/tmp", .Job(0), .Plain))?
+    if (try send(mut kid, script, SEND_TIMEOUT)) is .Err(e) {
+        std.sys.IoChild.abort(move kid)
+        fail std.sys.io(e.kind, e.path)
+    }
+    kid
+}
+
+/// Whether process `pid` is there (a zombie counts).
+fn alive(pid: u64) -> bool needs { std.sys.Process } { (try std.sys.Process.kill(pid, 0)).is_ok() }
+
+fn read_until(mut kid: std.sys.IoChild, mut into: std.bytes.Bytes, want: str) -> bool {
+    for _ in 0..200 {
+        if std.text.from_utf8_lossy(into).contains(want) { return true }
+        if read(mut kid, mut into, 100_000_000) is .Eof { return std.text.from_utf8_lossy(into).contains(want) }
+    }
+    false
+}
+
+test "ssh args keep batchmode and mux" {
+    let to = lb.config.SshDest { opts: ["-o", "Port=22001"], dest: "my-desktop" }
+    let a = ssh_args(to, r"C:\PROGRA~1\Git\bin\bash.exe -s", "/s/mux", .Job(1))
+    assert a.contains("BatchMode=yes")
+    assert a.contains("ControlPath=/s/mux/%C-j1")
+    for x in a { assert !x.contains("StrictHostKeyChecking") }
+    let n = a.len()
+    assert a[n - 3] == "Port=22001"
+    assert a[n - 2] == "my-desktop"
+    assert a[n - 1] == r"C:\PROGRA~1\Git\bin\bash.exe -s"
+    // Not in the original test: the whole list.
+    assert std.text.join(a, " ") == r"-T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o ControlMaster=auto -o ControlPath=/s/mux/%C-j1 -o ControlPersist=120 -o Port=22001 my-desktop C:\PROGRA~1\Git\bin\bash.exe -s"
+    assert ssh_args(to, "bash -s", "/s/mux", .Control).contains("ControlPath=/s/mux/%C-ctl")
+}
+
+test "pump wraps the shell for powershell" {
+    let p = pump_command(r"C:\PROGRA~1\Git\bin\bash.exe -s") ?? ""
+    assert p.contains(r"ProcessStartInfo 'C:\PROGRA~1\Git\bin\bash.exe','-s';")
+    assert p.contains(r"foreach($l in $input){$w.Write($l+[char]10);$w.Flush()};")
+    assert !p.contains("\"") && !p.contains("\n")
+    for i in 0..p.len() { assert p.byte(i) < 128 }
+    assert pump_command("bash -c 'x'") is .None
+    assert pump_command("") is .None
+    // Not in the original test: every byte of both.
+    assert pump_command_prio(" bash  -s ", true) == .Some(r"$s=New-Object Diagnostics.ProcessStartInfo 'bash','-s';$s.UseShellExecute=$false;$s.RedirectStandardInput=$true;$p=[Diagnostics.Process]::Start($s);try{$p.PriorityClass='BelowNormal'}catch{};$w=$p.StandardInput;foreach($l in $input){$w.Write($l+[char]10);$w.Flush()};$w.Close();$p.WaitForExit();exit $p.ExitCode")
+}
+
+test "local script runs" {
+    provide { std.sys.Host } {
+        let out = run_script(local(), "/tmp", "echo hi; echo err >&2; exit 3", std.time.seconds(5))?
+        assert out.code == .Some(3)
+        assert out.stdout == "hi\n"
+        assert out.stderr == "err\n"
+    }
+}
+
+test "local script times out" {
+    provide { std.sys.Host } {
+        let t = std.time.Timer.start()
+        let r = try run_script(local(), "/tmp", "sleep 5", std.time.millis(200))
+        assert r is .Err(_)
+        if r is .Err(e) { assert e.msg == "timed out after 0s" }
+        assert t.elapsed_ms() < 3000
+    }
+}
+
+// The rest isn't in the original.
+
+test "a script that is killed or not read to its end" {
+    provide { std.sys.Host } {
+        let big = "exit 4\n"
+        for _ in 0..20_000 { big.push("echo never read\n") }
+        assert run_script(local(), "/tmp", big, std.time.seconds(10))?.code == .Some(4)
+        // The shell above it says 128 + 9, like any shell. Without that shell there is no code.
+        assert run_script(local(), "/tmp", "kill -9 $$$$", std.time.seconds(10))?.code == .Some(137)
+        assert run_script(local(), "/tmp", "kill -9 $$PPID", std.time.seconds(10))?.code is .None
+        // More output than any pipe holds, on both streams at once.
+        let o = run_script(local(), "/tmp", "head -c 3000000 /dev/zero; head -c 3000000 /dev/zero >&2", std.time.seconds(20))?
+        assert o.stdout.len() == 3_000_000 && o.stderr.len() == 3_000_000
+    }
+}
+
+test "a missing program names the host" {
+    let r: Option<str> = .None
+    provide { std.sys.Host } {
+        let e = try spawn(std.sys.command("/nonexistent/ssh"))
+        match move e {
+            .Ok(kid) => std.sys.IoChild.abort(move kid)
+            .Err(e) => { r = .Some(io_text(e)) }
+        }
+    }
+    assert r == .Some("No such file or directory (os error 2)")
+}
+
+test "a long-running child talks back piece by piece" {
+    provide { std.sys.Host } {
+        let kid = kid_for("while read -r l; do echo \"got $$l\"; done; echo bye; exit 7\n")?
+        let got = std.bytes.Bytes.new()
+        assert read(mut kid, mut got, 50_000_000) is .Idle
+        let ok = true
+        for i in 0..3 {
+            if (try send(mut kid, "line$i\n", SEND_TIMEOUT)) is .Err(_) { ok = false }
+            if !read_until(mut kid, mut got, "got line$i\n") { ok = false }
+        }
+        kid.close_stdin()
+        let bye = read_until(mut kid, mut got, "bye\n")
+        let end = read(mut kid, mut got, 5_000_000_000)
+        let code = exit_code(std.sys.IoChild.close_exit(move kid)?)
+        assert ok && bye && end is .Eof
+        assert code == .Some(7)
+    }
+}
+
+test "send gives up on a child that doesn't read, and leaves none behind" {
+    provide { std.sys.Host } {
+        let kid = kid_for("sleep 3\n")?
+        let pid = kid.pid().to_u64()
+        let big = Vec.filled<u8>(300_000, 'x')
+        let t = std.time.Timer.start()
+        let r = try send(mut kid, big, 300_000_000)
+        let there = alive(pid)
+        std.sys.IoChild.abort(move kid)
+        assert r is .Err(e) && e.kind is .TimedOut
+        assert t.elapsed_ms() >= 300 && t.elapsed_ms() < 3000
+        assert there && !alive(pid)
+    }
+}
+
+test "ending a worker leaves what it cut loose running" {
+    provide { std.sys.Host } {
+        let kid = kid_for("sleep 3 >/dev/null 2>&1 </dev/null & echo \"pid $$!.\"; read -r x\n")?
+        let got = std.bytes.Bytes.new()
+        let seen = read_until(mut kid, mut got, ".")
+        std.sys.IoChild.abort(move kid)
+        assert seen
+        let text = std.text.from_utf8_lossy(got)
+        let job = std.num.parse_u64(text[4..text.find(".")?].clone())?
+        assert alive(job)
+        std.sys.Process.kill(job, 9)?
+    }
+}
+
+test "a big file goes to a child in pieces" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("lb-trans", { dir =>
+            let path = "$dir/pack"
+            let data = std.bytes.Bytes.new()
+            for i in 0..400_000 { data.push_str("$i,") }
+            std.sys.Fs.write(path, data.view_of().to_vec())?
+            // As the worker reads it: the length line, then lines of base64.
+            let kid = kid_for("read -r n; echo \"n=$$n\"; base64 -d | cksum\n")?
+            let sent = try send_file(mut kid, path, 57_000, { n => "$n\n" }, { b => "${std.enc.base64_str(b, .Standard)}\n" })
+            let missing = try send_file(mut kid, "/nonexistent/pack", 57_000, { n => "$n\n" }, { _ => "" })
+            let out = std.sys.IoChild.close(move kid)?
+            let plain = run_on_file(std.sys.command("cksum"), path)?
+            // It stops reading at once: not an error, and no child left.
+            let early = run_on_file(std.sys.command("true"), path)?
+            let none = try run_on_file(std.sys.command("cksum"), "/nonexistent/pack")
+            assert sent is .Ok(true) && missing is .Ok(false)
+            assert out.stdout == "n=${data.len()}\n${plain.stdout}"
+            assert plain.stdout.contains(" ${data.len()}")
+            assert early.status is .Code(0)
+            assert none is .Err(_)
+        })?
+    }
+}
+
+test "last line" {
+    assert last_line("a\n  b \n\n \n") == "b"
+    assert last_line("") == ""
+}
+
+test "local hosts need no master" {
+    provide { std.sys.Host } { ensure_master(local(), "/nonexistent", .Control)? }
+}

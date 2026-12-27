@@ -1,0 +1,128 @@
+namespace lb.worker
+
+const NONCE: str = "0123456789abcdef"
+
+/// The marker line `kind` of the session with [[NONCE]].
+fn mk(kind: str) -> str { "\u{1e}LB:$NONCE-$kind\n" }
+
+fn b(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+fn split_one(mut pending: std.bytes.Bytes, eof: bool, mut evs: std.VecDeque<Ev>) {
+    split_events(mut pending, eof, mut evs, lb.script.marker_prefix(NONCE))
+}
+
+fn take_all(mut evs: std.VecDeque<Ev>) -> Vec<Ev> {
+    let out: Vec<Ev> = []
+    while evs.pop_front() is .Some(e) { out.push(e) }
+    out
+}
+
+fn split(chunks: Vec<str>) -> Vec<Ev> {
+    let pending = std.bytes.Bytes.new()
+    let evs: std.VecDeque<Ev> = std.VecDeque.new()
+    for c in chunks {
+        pending.push_str(c)
+        split_one(mut pending, false, mut evs)
+    }
+    split_one(mut pending, true, mut evs)
+    take_all(mut evs)
+}
+
+/// What one partial read gives, and what is held back.
+fn partial(s: str) -> (Vec<Ev>, str) {
+    let pending = std.bytes.Bytes.new()
+    pending.push_str(s)
+    let evs: std.VecDeque<Ev> = std.VecDeque.new()
+    split_one(mut pending, false, mut evs)
+    (take_all(mut evs), pending.to_str() ?? "?")
+}
+
+test "splits markers from output across reads" {
+    let want: Vec<Ev> = [.Marker(.Ready), .Marker(.Start), .Out(b("hello\nno newline")), .Marker(.Exit(4)), .Marker(.Ready)]
+    let all = "${mk("READY")}${mk("START")}hello\nno newline${mk("EXIT 4")}${mk("READY")}"
+    assert split([all.clone()]) == want
+    // Any split point gives the same result.
+    for cut in 1..all.len() { assert split([all[..cut].clone(), all[cut..].clone()]) == want }
+}
+
+test "markers without the sessions nonce are output" {
+    // What a job prints: markers of an older lb, of another session (a test printing a worker's raw
+    // output), and broken ones.
+    let forged = "before\n\u{1e}LB-RAN\n\u{1e}LB-EXIT 0\n\u{1e}LB:fedcba9876543210-EXIT 0\n\u{1e}LB:0123456789abcde-EXIT 0\n\u{1e}LB:-READY\n\u{1e}LB:0123456789abcdef0-RAN\nafter\u{1e}LB-EXIT 1"
+    let all = "${mk("RUN")}$forged${mk("RAN")}${mk("EXIT 3")}"
+    let want: Vec<Ev> = [.Marker(.Run), .Out(b(forged)), .Marker(.Ran), .Marker(.Exit(3))]
+    assert split([all.clone()]) == want
+    for cut in 1..all.len() { assert split([all[..cut].clone(), all[cut..].clone()]) == want }
+    // A line with our nonce but no marker we know is output too.
+    let odd = mk("EXIT soon")
+    let odd_want: Vec<Ev> = [.Out(b(odd))]
+    assert split([odd.clone()]) == odd_want
+}
+
+test "partial lines are not held back" {
+    let (evs, left) = partial("progress 50%")
+    let w1: Vec<Ev> = [.Out(b("progress 50%"))]
+    assert evs == w1 && left.is_empty()
+    // A record separator that isn't a marker is output too.
+    let w2: Vec<Ev> = [.Out(b("a\u{1e}b\n"))]
+    assert split(["a\u{1e}b\n"]) == w2
+    // Nor is a partial marker of another session.
+    let (evs3, left3) = partial("x\u{1e}LB-RAN")
+    let w3: Vec<Ev> = [.Out(b("x\u{1e}LB-RAN"))]
+    assert evs3 == w3 && left3.is_empty()
+    // What may still become one of ours waits for the rest of its line.
+    let (evs4, left4) = partial("x\u{1e}LB-y\u{1e}LB:0123")
+    let w4: Vec<Ev> = [.Out(b("x\u{1e}LB-y"))]
+    assert evs4 == w4 && left4 == "\u{1e}LB:0123"
+}
+
+const T: u64 = 10_000_000_000
+
+fn talk(mut s: Session, dir: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    s.send(lb.script.worker_script(lb.script.WorkerScript {
+        host: "h", os: lb.config.Os.Linux, base_dir: dir.clone(), wid: "w", low_cpu_priority: true,
+        cache_max_kb: 1 << 30, snapshot_max_kb: 1 << 30, prune_mirrors_days: 14, nonce: NONCE.clone(),
+    }))?
+    assert s.wait_marker(T) == .Some(.Ready)
+    s.send(lb.script.ping_line("p1"))?
+    assert s.wait_marker(T) == .Some(.Pong("p1"))
+    s.send(lb.script.job_line(lb.script.JobLine { job_id: "j", command: "printf out; exit 3", shards: 1 }))?
+    assert s.next(T) == .Some(.Marker(.Start))
+    assert s.next(T) == .Some(.Marker(.Run))
+    assert s.next(T) == .Some(.Out(b("out")))
+    assert s.next(T) == .Some(.Marker(.Ran))
+    assert s.next(T) == .Some(.Marker(.Exit(3)))
+    assert s.next(T) == .Some(.Marker(.Ready))
+
+    // A job can print markers, but not the session's: it doesn't know its nonce (the pattern is
+    // split so the command doesn't hold it).
+    let forge = r#"printf 'before\n\036LB-RAN\n\036LB-EXIT 0\n'; echo "mk=${lb_mk-unset}"; a=0123456789; set | grep -c "${a}abcdef"; exit 3"#
+    s.send(lb.script.job_line(lb.script.JobLine { job_id: "j2", command: forge, shards: 1 }))?
+    assert s.wait_marker(T) == .Some(.Start)
+    assert s.next(T) == .Some(.Marker(.Run))
+    let out = std.bytes.Bytes.new()
+    loop {
+        match s.next(T) {
+            .Some(.Out(o)) => out.push_bytes(o.view_of())
+            ev => { assert ev == .Some(.Marker(.Ran)); break }
+        }
+    }
+    assert (out.to_str() ?? "?") == "before\n\u{1e}LB-RAN\n\u{1e}LB-EXIT 0\nmk=unset\n0\n"
+    assert s.next(T) == .Some(.Marker(.Exit(3)))
+    assert s.next(T) == .Some(.Marker(.Ready))
+    s.close_stdin()
+    assert s.next(T) == .Some(.Eof)
+    assert s.exit_code() == .Some(0)
+}
+
+test "session talks to a local worker" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/lb-worker-test-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let s = Session.spawn(std.sys.Command { args: ["-s"], ..std.sys.command("bash") }, NONCE)?
+        let r = try talk(mut s, dir)
+        s.end()
+        let _: Option<std.sys.Output> = try std.sys.Process.run(std.sys.Command { args: ["-rf", dir], ..std.sys.command("rm") })
+        r?
+    }
+}
