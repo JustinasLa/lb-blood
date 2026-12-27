@@ -1,0 +1,220 @@
+/// `lb setup-agents`: install the loadbearer skill and a short instructions block for every AI
+/// agent found on this machine, idempotently.
+namespace lb.agents
+
+pub const SKILL_MD: str = lb.assets.SKILL_MD
+pub const BLOCK_BODY: str = lb.assets.INSTRUCTIONS_BLOCK
+pub const START: str = "<!-- loadbearer:start -->"
+pub const END: str = "<!-- loadbearer:end -->"
+
+/// One agent. To support another agent, add one entry to [[TARGETS]].
+pub struct AgentTarget {
+    pub name: str
+    /// The agent's config directory, relative to $HOME. `*` matches any one directory name. An
+    /// agent whose directory is missing is skipped.
+    pub root: str
+    /// Where the skill goes, relative to the root.
+    pub skill_dir: str
+    /// Global instructions file, relative to the root.
+    pub instructions: str
+}
+
+pub const TARGETS: [AgentTarget; 3] = [
+    AgentTarget { name: "claude", root: ".claude", skill_dir: "skills/loadbearer", instructions: "CLAUDE.md" },
+    AgentTarget { name: "codex", root: ".codex", skill_dir: "skills/loadbearer", instructions: "AGENTS.md" },
+    // Gemini (e.g. Neon) via Antigravity under T3, which runs it with its own per-provider config
+    // dir. Tested: skills are read from <root>/skills and rules from <root>/AGENTS.md there;
+    // ~/.gemini/config and ~/.gemini/antigravity/skills are not read.
+    AgentTarget {
+        name: "antigravity"
+        root: ".t3/userdata/providers/antigravity/*/config"
+        skill_dir: "skills/loadbearer"
+        instructions: "AGENTS.md"
+    },
+]
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Change { Create, Update, Unchanged }
+
+pub struct Action {
+    pub target: str
+    pub kind: str
+    pub path: str
+    pub change: Change
+    pub content: str
+}
+
+/// The existing directories a root pattern matches under `home`.
+pub fn expand_root(home: str, root: str) -> Vec<str> needs { std.sys.Fs } {
+    let paths: Vec<str> = [home.clone()]
+    for comp in root.split("/") {
+        let next: Vec<str> = []
+        for p in paths {
+            if comp == "*" {
+                // Sorted by name.
+                for e in std.sys.Fs.list(p) ?? [] { if e.kind is .Dir { next.push(std.path.join(p, e.name)) } }
+            } else {
+                next.push(std.path.join(p, comp))
+            }
+        }
+        paths = next
+    }
+    let out: Vec<str> = []
+    for p in paths { if lb.util.is_dir(p) { out.push(p.clone()) } }
+    out
+}
+
+/// Insert or replace the marked loadbearer block, leaving everything else alone.
+pub fn upsert_block(existing: str, body: str) -> str {
+    let block = "$START\n${std.text.trim_end(body)}\n$END"
+    let s = existing.find(START) ?? std.u64.MAX
+    let e = existing.find(END) ?? std.u64.MAX
+    if s < e && e != std.u64.MAX { return "${existing[..s]}$block${existing[e + END.len()..]}" }
+    let out = std.text.trim_end(existing)
+    if !out.is_empty() { out.push("\n\n") }
+    out.push(block)
+    out.push("\n")
+    out
+}
+
+fn change_for(path: str, content: str) -> Change needs { std.sys.Fs } {
+    match lb.util.read_opt(path) {
+        .Some(old) => if old == content { Change.Unchanged } else { Change.Update }
+        .None => Change.Create
+    }
+}
+
+/// Everything setup-agents would write, for the selected targets.
+pub fn plan(home: str, only: Vec<str>) -> Vec<Action> needs { std.sys.Fs } {
+    let actions: Vec<Action> = []
+    for t in TARGETS {
+        if !only.is_empty() && !only.contains(t.name) { continue }
+        for dir in expand_root(home, t.root) {
+            let skill = std.path.join(std.path.join(dir, t.skill_dir), "SKILL.md")
+            actions.push(Action {
+                target: t.name.clone()
+                kind: "skill"
+                change: change_for(skill, SKILL_MD)
+                path: skill
+                content: SKILL_MD.clone()
+            })
+            let instr = std.path.join(dir, t.instructions)
+            let new = upsert_block(lb.util.read_opt(instr) ?? "", BLOCK_BODY)
+            actions.push(Action {
+                target: t.name.clone()
+                kind: "instructions"
+                change: change_for(instr, new)
+                path: instr
+                content: new
+            })
+        }
+    }
+    actions
+}
+
+pub fn apply(actions: Vec<Action>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for a in actions {
+        if a.change == Change.Unchanged { continue }
+        lb.util.make_parent(a.path)?
+        let tmp = std.path.with_extension(a.path, "lb-tmp") ?? "${a.path}.lb-tmp"
+        lb.util.write_file(tmp, a.content, 0o666)?
+        std.sys.Fs.rename(tmp, a.path)?
+    }
+}
+
+/// Targets with something missing or outdated (for `lb doctor`).
+pub fn missing_installs() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    let last: str = ""
+    for a in plan(lb.config.home_dir(), []) {
+        if a.change == Change.Unchanged { continue }
+        let s = "${a.target} ${a.kind}"
+        if s != last { out.push(s.clone()) }
+        last = s
+    }
+    out
+}
+
+fn tilde(p: str) -> str needs { std.sys.Env } {
+    let home = std.text.trim_end(lb.util.clean_path(lb.config.home_dir()))
+    let dir = if home.ends_with("/") { home } else { "$home/" }
+    let path = lb.util.clean_path(p)
+    if path.starts_with(dir) { "~/${path[dir.len()..]}" } else { p.clone() }
+}
+
+// Fields in the order of their names: Rust prints these through `json!`, which sorts them.
+@derive(std.Json)
+priv struct TargetOut { instructions: str, name: str, roots: Vec<str>, skill: str }
+
+@derive(std.Json)
+priv struct ActionOut { change: Change, kind: str, path: str, target: str }
+
+@derive(std.Json)
+priv struct SetupOut { actions: Vec<ActionOut>, dry_run: bool, lb_on_minimal_path: bool }
+
+fn pad(s: str, width: u64) -> str {
+    let out: str = ""
+    std.text.push_pad_end(mut out, s, width, std.text.Char(' '))
+    out
+}
+
+pub fn run(ctx: lb.cli.Ctx, a: lb.cli.SetupArgs) -> i32
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { lb.cli.Fail } {
+    if a.list {
+        if ctx.json {
+            let list: Vec<TargetOut> = []
+            for t in TARGETS {
+                list.push(TargetOut {
+                    instructions: "<root>/${t.instructions}"
+                    name: t.name.clone()
+                    roots: ["~/${t.root}"]
+                    skill: "<root>/${t.skill_dir}/SKILL.md"
+                })
+            }
+            lb.cli.print_json(list)
+        } else {
+            for t in TARGETS {
+                lb.util.println("${pad(t.name, 12)} roots: ~/${t.root}  skill: <root>/${t.skill_dir}/SKILL.md  instructions: <root>/${t.instructions}")
+            }
+        }
+        return lb.cli.exit.OK
+    }
+    let known: Vec<str> = []
+    for t in TARGETS { known.push(t.name.clone()) }
+    for name in a.target {
+        if !known.contains(name) {
+            fail lb.cli.Fail.new(lb.cli.exit.USAGE,
+                "unknown target ${lb.debug_str(name)}; known: ${std.text.join(known, ", ")}")
+        }
+    }
+    let actions = plan(lb.config.home_dir(), a.target)
+    if !a.dry_run {
+        try { apply(actions)? } catch {
+            e => fail lb.cli.Fail.new(lb.cli.exit.FAILED, "cannot write: ${lb.util.io_text(e)}")
+        }
+    }
+    let on_path = lb.doctor.on_minimal_path("lb") is .Some(_)
+    if ctx.json {
+        let list: Vec<ActionOut> = []
+        for x in actions {
+            list.push(ActionOut { change: x.change, kind: x.kind.clone(), path: x.path.clone(), target: x.target.clone() })
+        }
+        lb.cli.print_json(SetupOut { actions: list, dry_run: a.dry_run, lb_on_minimal_path: on_path })
+        return lb.cli.exit.OK
+    }
+    for x in actions {
+        let verb = match x.change {
+            .Unchanged => "unchanged"
+            .Create => if a.dry_run { "would create" } else { "created" }
+            .Update => if a.dry_run { "would update" } else { "updated" }
+        }
+        lb.util.println("${pad(x.target, 12)} ${pad(x.kind, 13)} ${tilde(x.path)}  $verb")
+    }
+    if actions.is_empty() { lb.util.println("no agent config directories found") }
+    if !on_path {
+        let exe = std.sys.Process.self_path() ?? "~/.local/bin/lb"
+        lb.util.println("warning: `lb` is not on the minimal PATH agents' non-login shells use.\n  fix: sudo ln -sf $exe /usr/local/bin/lb")
+    }
+    lb.cli.exit.OK
+}

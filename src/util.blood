@@ -1,0 +1,101 @@
+/// Small things Rust's std gave the original: file checks that follow links, `println!`, `{:?}` of
+/// a string and the text of an I/O error.
+namespace lb.util
+
+fn stat(p: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Whether something is at `p`; a dangling link is nothing.
+pub fn exists(p: str) -> bool needs { std.sys.Fs } { stat(p) is .Some(_) }
+
+pub fn is_dir(p: str) -> bool needs { std.sys.Fs } { stat(p) is .Some(s) && s.kind is .Dir }
+
+/// A regular file someone may execute.
+pub fn is_executable(p: str) -> bool needs { std.sys.Fs } {
+    stat(p) is .Some(s) && s.kind is .File && (s.mode & 0o111) != 0
+}
+
+/// The text at `p`, or `.None` when it can't be read (or isn't UTF-8).
+pub fn read_opt(p: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(p)?) } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+/// Write `text` to `p` in place. A new file gets `mode`, less the umask.
+pub fn write_file(p: str, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(p), .Truncate, mode)?
+    let wrote = try std.sys.Fs.write_all(fd, text)
+    if wrote is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail e.clone()
+    }
+    std.sys.Fs.close(move fd)?
+}
+
+/// Set a Unix file mode, if it isn't that already. std has no chmod outside FFI, so this runs the command.
+pub fn set_mode(p: str, mode: u32) needs { std.sys.Fs, std.sys.Process } fails { lb.Fail } {
+    let st = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))? } catch { e => fail lb.Fail.new(io_text(e)) }
+    if (st.mode & 0o7777).to_u32() == mode { return }
+    let digits = "${(mode >> 6) & 7}${(mode >> 3) & 7}${mode & 7}"
+    let out = try { std.sys.Process.run_status(cmd("chmod", [digits, "--", p.clone()]))? } catch {
+        e => fail lb.Fail.new("cannot run chmod: ${io_text(e)}")
+    }
+    if !ok(out) { fail lb.Fail.new(out.stderr.trim()) }
+}
+
+/// Make the directory `p` is in. A bare file name has none to make.
+pub fn make_parent(p: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent(p) ?? ""
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+}
+
+/// An I/O error the way Rust's lb words it: `Connection refused (os error 111)`.
+pub fn io_text(e: std.sys.IoError) -> str {
+    let code: i32 = match e.kind {
+        .NotFound => std.os.ENOENT
+        .Denied => std.os.EACCES
+        .NotPermitted => std.os.EPERM
+        .Exists => std.os.EEXIST
+        .NotDir => std.os.ENOTDIR
+        .IsDir => std.os.EISDIR
+        .NotEmpty => std.os.ENOTEMPTY
+        .Invalid => std.os.EINVAL
+        .TimedOut => std.os.ETIMEDOUT
+        .BrokenPipe => std.os.EPIPE
+        .WouldBlock => std.os.EAGAIN
+        .UnexpectedEof => return "failed to fill whole buffer"
+        .Other(c) => c
+    }
+    "${(std.os.Errno { code }).message()} (os error $code)"
+}
+
+pub fn cmd(program: str, move args: Vec<str>) -> std.sys.Command {
+    std.sys.Command { args, ..std.sys.command(program) }
+}
+
+/// Whether the command ended with exit code 0.
+pub fn ok(o: std.sys.Output) -> bool { o.status == std.sys.Exit.Code { code: 0 } }
+
+/// `println!`. A closed stdout is not worth an error here.
+pub fn println(s: str) needs { std.sys.Stdio } { print("$s\n") }
+
+pub fn print(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(s) ?? () }
+
+/// `path` with repeated `/` and `.` parts taken out, the way Rust compares paths. `..` stays.
+pub fn clean_path(p: str) -> str {
+    let parts: Vec<str> = []
+    for c in p.split("/") {
+        if !c.is_empty() && (c != "." || (parts.is_empty() && !p.starts_with("/"))) { parts.push(c.clone()) }
+    }
+    let rest = std.text.join(parts, "/")
+    if p.starts_with("/") { "/$rest" } else { rest }
+}
+
+/// The first line of `s`, or nothing.
+pub fn first_line(s: str) -> str {
+    for l in std.text.lines(s) { return l.clone() }
+    ""
+}

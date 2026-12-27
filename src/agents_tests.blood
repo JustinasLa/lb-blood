@@ -1,0 +1,66 @@
+namespace lb.agents
+
+test "block is appended once and replaced" {
+    let orig = "# Other section\n\nKeep me.\n"
+    let once = upsert_block(orig, "hello")
+    assert once.starts_with(std.text.trim_end(orig))
+    assert once.contains("$START\nhello\n$END")
+    // Idempotent.
+    assert upsert_block(once, "hello") == once
+    let changed = upsert_block(once, "bye")
+    assert changed.contains("bye") && !changed.contains("hello")
+    assert std.text.count(changed, START) == 1
+    assert changed.starts_with("# Other section")
+    let tail = "$once\n# After\n"
+    let re = upsert_block(tail, "bye")
+    // Text after the block is kept.
+    assert re.ends_with("# After\n")
+    assert upsert_block("", "x") == "$START\nx\n$END\n"
+}
+
+test "plan and apply in a fake home" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("lb-agents")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = t.path().clone()
+        let gem = ".t3/userdata/providers/antigravity/abc123/config"
+        std.sys.Fs.make_dir_all("$h/.claude")?
+        std.sys.write_text("$h/.claude/CLAUDE.md", "# Mine\n\nstuff\n")?
+        std.sys.Fs.make_dir_all("$h/$gem")?
+        std.sys.write_text("$h/$gem/config.json", "{}")?
+        let acts = plan(h, [])
+        let paths: Vec<str> = []
+        for a in acts { paths.push(a.path[h.len() + 1..].clone()) }
+        assert paths.contains(".claude/skills/loadbearer/SKILL.md")
+        assert paths.contains(".claude/CLAUDE.md")
+        for p in paths {
+            // No ~/.codex: skipped.
+            assert !p.starts_with(".codex")
+            assert !p.starts_with(".gemini")
+        }
+        assert paths.contains("$gem/AGENTS.md")
+        assert paths.contains("$gem/skills/loadbearer/SKILL.md")
+        apply(acts)?
+        let claude = std.sys.Fs.read_text("$h/.claude/CLAUDE.md")?
+        assert claude.starts_with("# Mine\n\nstuff\n")
+        assert claude.contains(START)
+        // Other files untouched.
+        assert std.sys.Fs.read_text("$h/$gem/config.json")? == "{}"
+        let again = plan(h, [])
+        assert again.len() == 4
+        for a in again { assert a.change == Change.Unchanged }
+        assert plan(h, ["codex"]).is_empty()
+    }
+}
+
+test "skill has frontmatter and triggers" {
+    assert SKILL_MD.starts_with("---\nname: loadbearer\ndescription: ")
+    let desc = std.text.lower(std.text.lines(SKILL_MD)[2])
+    for word in [
+        "ci", "tests", "builds", "benchmarks", "simulations", "offload", "spread load",
+        "use my other machines", "parallel", "long",
+    ] { assert desc.contains(word) }
+    assert SKILL_MD.contains("lb guide")
+    let lines = std.text.lines(BLOCK_BODY).len()
+    assert lines >= 5 && lines <= 8
+}

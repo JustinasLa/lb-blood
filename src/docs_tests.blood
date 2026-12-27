@@ -1,0 +1,87 @@
+/// docs.rs: the agent docs must match the real command line.
+namespace lb.cli
+
+/// All visible subcommand names, for docs tests (hidden ones like `lb man` are documented in
+/// docs/REFERENCE.md instead).
+fn subcommand_names() -> Vec<str> { [s.name.clone() for s in lb.args.table().subs if !s.hide && s.name != "help"] }
+
+/// The words of a shell command line after the first, with quotes as in sh.
+fn words_after_lb(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    let open: u8 = 0
+    for c in std.bytes.of_str("$line ").view_of() {
+        if c == open { open = 0 }
+        else if open == 0 && (c == '\'' || c == '"') { open = c }
+        else if open == 0 && c == ' ' { if word != "" { out.push(word.clone()); word = "" } }
+        else { word.push_scalar(c.to_u32()) }
+    }
+    assert open == 0
+    out[1..].to_vec()
+}
+
+fn parses(line: str) -> bool needs { std.sys.Env } {
+    let words = words_after_lb(line)
+    (try lb.clap.parse(lb.args.table(), words)).is_ok()
+}
+
+fn has_upper(s: str) -> bool {
+    for c in s.chars() { if c >= 'A' && c <= 'Z' { return true } }
+    false
+}
+
+/// What is between backticks in `text`.
+fn spans(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let inside = false
+    for p in text.split("`") {
+        if inside { out.push(p.clone()) }
+        inside = !inside
+    }
+    out
+}
+
+/// `lb ...` command lines from the guide's code blocks and inline code spans.
+fn guide_examples() -> Vec<str> {
+    let out: Vec<str> = []
+    let prose = ""
+    let in_block = false
+    for line in GUIDE.lines() {
+        if line.starts_with("```") { in_block = !in_block; continue }
+        if !in_block { prose.push(line); prose.push("\n"); continue }
+        // Without a trailing "  # comment".
+        let l = line.trim()
+        if l.starts_with("lb ") { out.push(l[..l.find("  #") ?? l.len()].trim()) }
+    }
+    for part in spans(prose) {
+        // Not bare mentions (`lb run`) and placeholders (`lb drain HOST`).
+        if part.starts_with("lb ") && part.trim().split(" ").len() > 2 && !has_upper(part) { out.push(part.clone()) }
+    }
+    out
+}
+
+test "every subcommand is in the guide" { for name in subcommand_names() { assert GUIDE.contains("lb $name") } }
+
+test "guide examples parse" {
+    let examples = guide_examples()
+    assert examples.len() >= 10
+    // `--secret NAME` reads $NAME while parsing.
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("GH_TOKEN", "example")])?) } { for e in examples { assert parses(e) } }
+}
+
+test "the guide is compact" { assert GUIDE.lines().len() <= 80 }
+
+test "skill examples parse" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+        let bad: Vec<str> = []
+        for part in spans(lb.assets.SKILL_MD) { if part.starts_with("lb ") && !has_upper(part) && !parses(part) { bad.push(part.clone()) } }
+        assert bad.is_empty()
+    }
+}
+
+test "copies of the docs match" {
+    provide { std.sys.Host } {
+        assert std.sys.Fs.read_text(".agents/skills/loadbearer/SKILL.md")? == lb.assets.SKILL_MD
+        assert std.sys.Fs.read_text("docs/AGENT_GUIDE.md")? == GUIDE
+    }
+}

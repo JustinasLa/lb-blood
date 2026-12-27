@@ -115,8 +115,6 @@ enum Body {
     Empty
     Json { text: str }
     Bytes { data: Vec<u8> }
-    /// Read from this file while it is sent.
-    File { path: str }
 }
 
 struct Req {
@@ -124,8 +122,6 @@ struct Req {
     path: str
     body: Body = .Empty
     timeout_ms: u64 = REQUEST_MS
-    /// Write the body of a 2xx reply to this file instead of keeping it.
-    save_to: Option<str> = .None
 }
 
 struct Reply {
@@ -153,15 +149,12 @@ enum NoReply {
     Unreachable { detail: str }
     /// The connection broke, or the request can't be sent at all.
     Failed { detail: str }
-    /// A file on this side can't be read or written.
-    Local { msg: str }
 }
 
 fn NoReply.detail(e: NoReply) -> str {
     match e {
         .Unreachable { detail } => detail.clone()
         .Failed { detail } => detail.clone()
-        .Local { msg } => msg.clone()
     }
 }
 
@@ -173,7 +166,6 @@ fn send_err(c: Client, e: NoReply) -> ClientError {
     match e {
         .Unreachable { detail } => .Unreachable { url: c.base.clone(), detail: detail.clone() }
         .Failed { detail } => .Other { msg: "request to ${c.base} failed: $detail" }
-        .Local { msg } => .Other { msg: msg.clone() }
     }
 }
 
@@ -316,15 +308,6 @@ pub fn Client.check_snapshot(c: Client, id: str, scope: Option<str>) -> Snapshot
 
 /// Upload a snapshot pack (full, or delta against `base`).
 pub fn Client.upload_snapshot(c: Client, id: str, move pack: Vec<u8>, base: Option<str>, scope: Option<str>) needs { Http } fails { ClientError } {
-    upload(c, id, .Bytes { data: pack }, base, scope)?
-}
-
-/// `upload_snapshot` for a pack in a file, which is never in memory as a whole (over `http://`).
-pub fn Client.upload_snapshot_file(c: Client, id: str, path: str, base: Option<str>, scope: Option<str>) needs { Http } fails { ClientError } {
-    upload(c, id, .File { path: path.clone() }, base, scope)?
-}
-
-fn upload(c: Client, id: str, move body: Body, base: Option<str>, scope: Option<str>) needs { Http } fails { ClientError } {
     let path = "/snapshots/$id"
     let sep = "?"
     if base is .Some(b) {
@@ -332,7 +315,7 @@ fn upload(c: Client, id: str, move body: Body, base: Option<str>, scope: Option<
         sep = "&"
     }
     if scope is .Some(s) { path.push("${sep}scope=$s") }
-    let _ = send(c, Req { method: .Put, path, body, timeout_ms: TRANSFER_MS })?
+    let _ = send(c, Req { method: .Put, path, body: .Bytes { data: pack }, timeout_ms: TRANSFER_MS })?
 }
 
 /// Upload a `--here` snapshot unless the daemon already has it.
@@ -343,25 +326,14 @@ pub fn Client.put_snapshot(c: Client, id: str, move pack: Vec<u8>) needs { Http 
 
 /// The job's `--out` files as a tar archive; None if it has none here.
 pub fn Client.out(c: Client, id: str) -> Option<Vec<u8>> needs { Http } fails { ClientError } {
-    let .Some(r) = get_out(c, id, .None)? else { return .None }
-    .Some(r.body.clone())
-}
-
-/// `out` into the file `path`, which is never in memory as a whole (over `http://`); false if there
-/// are none here. The file is left alone then, and removed when the download breaks off.
-pub fn Client.out_to_file(c: Client, id: str, path: str) -> bool needs { Http } fails { ClientError } {
-    get_out(c, id, .Some(path.clone()))? is .Some(_)
-}
-
-fn get_out(c: Client, id: str, move save_to: Option<str>) -> Option<Reply> needs { Http } fails { ClientError } {
-    let r = send(c, Req { method: .Get, path: "/jobs/$id/out", timeout_ms: TRANSFER_MS, save_to }) catch {
+    let r = send(c, Req { method: .Get, path: "/jobs/$id/out", timeout_ms: TRANSFER_MS }) catch {
         e => {
             if e is .Api { status: 404, .. } { return .None }
             fail e
         }
     }
     if !r.whole { fail .Other { msg: "downloading --out files: ${undecodable(r)}" } }
-    .Some(r)
+    .Some(r.body.clone())
 }
 
 /// Let the daemon delete the job's `--out` files.
@@ -430,7 +402,7 @@ fn bad_url(url: str) -> str {
 
 fn io_fail(e: std.sys.IoError) -> NoReply {
     if e.kind is .TimedOut { return .Unreachable { detail: "operation timed out" } }
-    .Failed { detail: lb.transport.io_text(e) }
+    .Failed { detail: lb.util.io_text(e) }
 }
 
 /// A connection to `host`, over the first of its addresses that answers.
@@ -448,7 +420,7 @@ fn dial(host: str, port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Dns, std
         let left = (until - now).to_i64()
         match try std.sys.Net.connect(to, .Some(std.os.Timespec { sec: left / 1_000_000_000, nsec: left % 1_000_000_000 })) {
             .Ok(fd) => return fd
-            .Err(e) => { last = if e.kind is .TimedOut { "deadline has elapsed" } else { lb.transport.io_text(e) } }
+            .Err(e) => { last = if e.kind is .TimedOut { "deadline has elapsed" } else { lb.util.io_text(e) } }
         }
     }
     fail .Unreachable { detail: last }
@@ -495,39 +467,17 @@ fn send_bytes(fd: std.os.Fd, mut w: Wire, data: [u8]) -> bool needs { std.sys.Ne
     true
 }
 
-fn close_file(move f: Option<std.os.Fd>) needs { std.sys.Fs } { if move f is .Some(fd) { std.sys.Fs.close_quiet(move fd) } }
-
-/// The file to send, if it is one, and how many bytes the body has.
-fn open_body(b: Body) -> (Option<std.os.Fd>, u64) needs { std.sys.Fs } fails { NoReply } {
-    let path = match b {
-        .Empty => return (.None, 0)
-        .Json { text } => return (.None, text.len())
-        .Bytes { data } => return (.None, data.len())
-        .File { path } => path.clone()
-    }
-    let f = std.sys.Fs.open(path, .Read) catch { e => fail cannot_read(path, e) }
-    match try std.sys.Fs.size(f) {
-        .Ok(n) => (.Some(move f), n)
-        .Err(e) => {
-            std.sys.Fs.close_quiet(move f)
-            fail cannot_read(path, e)
-        }
-    }
-}
-
-fn cannot_read(path: str, e: std.sys.IoError) -> NoReply { .Local { msg: "cannot read $path: ${lb.transport.io_text(e)}" } }
-
-fn cannot_write(path: str, e: std.sys.IoError) -> NoReply { .Local { msg: "cannot write $path: ${lb.transport.io_text(e)}" } }
-
 fn exchange_plain(c: Client, req: Req, move url: str, u: http.Url) -> Reply needs { Http } fails { NoReply } {
     let until = std.sys.Clock.now() + req.timeout_ms * 1_000_000
-    // Before anything is sent: whether the file can be read, and how long it is.
-    let (file, len) = open_body(req.body)?
-    defer close_file(move file)
+    let len: u64 = match req.body {
+        .Empty => 0
+        .Json { text } => text.len()
+        .Bytes { data } => data.len()
+    }
     let headers = ""
     if c.token is .Some(t) { headers.push("authorization: Bearer $t\r\n") }
     if req.body is .Json { .. } { headers.push("content-type: application/json\r\n") }
-    if req.body is .Bytes { .. } | .File { .. } { headers.push("content-type: application/octet-stream\r\n") }
+    if req.body is .Bytes { .. } { headers.push("content-type: application/octet-stream\r\n") }
     let head = http.format_request_head(req.method, u, "*/*", headers, len, false) catch {
         _ => fail .Failed { detail: "invalid URL" }
     }
@@ -547,7 +497,6 @@ fn exchange_plain(c: Client, req: Req, move url: str, u: http.Url) -> Reply need
                 .Empty => {}
                 .Json { text } => { let _ = send_bytes(fd, mut w, text)? }
                 .Bytes { data } => { let _ = send_bytes(fd, mut w, data)? }
-                .File { .. } => if file is .Some(f) { send_open_file(fd, mut w, f, len)? }
             }
         }
         std.sys.Poll.modify_fd(mut w.poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
@@ -556,23 +505,10 @@ fn exchange_plain(c: Client, req: Req, move url: str, u: http.Url) -> Reply need
     // A daemon that refuses an upload can hang up before it has all of it: its answer counts, not
     // the broken pipe.
     if sent is .Some(e) && !(e.kind is .BrokenPipe | .Other(_)) { fail io_fail(e) }
-    let r = try read_reply(fd, mut w, req, url)
+    let r = try read_reply(fd, mut w, url)
     match move r {
         .Ok(r) => r
         .Err(e) => if sent is .Some(first) { fail io_fail(first) } else { fail e }
-    }
-}
-
-fn send_open_file(fd: std.os.Fd, mut w: Wire, f: std.os.Fd, len: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
-    let buf = std.bytes.Bytes.new()
-    let at: u64 = 0
-    while at < len {
-        buf.clear()
-        let n = std.sys.Fs.read_at(f, at, std.num.min(PIECE, len - at), mut buf)?
-        // The file got shorter: the daemon must not take what it has for all of it.
-        if n == 0 { fail std.sys.io(.UnexpectedEof, "") }
-        if !send_bytes(fd, mut w, buf.view_of())? { return }
-        at += n
     }
 }
 
@@ -589,24 +525,7 @@ fn recv(fd: std.os.Fd, mut w: Wire, mut rx: std.bytes.Bytes) -> u64 needs { std.
     }
 }
 
-/// Where the body of a reply goes.
-struct Sink {
-    file: Option<std.os.Fd> = .None
-    path: str = ""
-    kept: std.bytes.Bytes = std.bytes.Bytes.new()
-}
-
-fn Sink.put(mut s: Sink, data: [u8]) needs { std.sys.Fs } fails { NoReply } {
-    let .Some(f) = s.file else { s.kept.push_bytes(data); return }
-    std.sys.Fs.write_all(f, data) catch { e => fail cannot_write(s.path, e) }
-}
-
-fn Sink.close(move s: Sink) needs { std.sys.Fs } {
-    let Sink { file, .. } = move s
-    close_file(move file)
-}
-
-fn read_reply(fd: std.os.Fd, mut w: Wire, req: Req, url: str) -> Reply needs { Http } fails { NoReply } {
+fn read_reply(fd: std.os.Fd, mut w: Wire, url: str) -> Reply needs { Http } fails { NoReply } {
     let rx = std.bytes.Bytes.new()
     let scan: u64 = 0
     let head = loop {
@@ -623,14 +542,9 @@ fn read_reply(fd: std.os.Fd, mut w: Wire, req: Req, url: str) -> Reply needs { H
         let n = recv(fd, mut w, mut rx) catch { e => fail io_fail(e) }
         if n == 0 { fail .Failed { detail: "connection closed before message completed" } }
     }
-    let sink = if req.save_to is .Some(p) && head.status >= 200 && head.status < 300 {
-        let f = std.sys.Fs.open(p, .Truncate) catch { e => fail cannot_write(p, e) }
-        Sink { file: .Some(move f), path: p.clone() }
-    } else { Sink {} }
-    defer Sink.close(move sink)
-    let whole = try read_body(fd, mut w, head.framing, mut rx, mut sink)
-    if sink.path != "" && !(whole is .Ok(true)) { let _ = try std.sys.Fs.remove(sink.path) }
-    Reply { url: url.clone(), status: head.status, headers: head.headers.clone(), whole: whole?, body: sink.kept.view_of().to_vec() }
+    let body = std.bytes.Bytes.new()
+    let whole = read_body(fd, mut w, head.framing, mut rx, mut body)
+    Reply { url: url.clone(), status: head.status, headers: head.headers.clone(), whole, body: std.bytes.Bytes.into_vec(move body) }
 }
 
 /// Decode more of a chunked body; how much of `data` that used, or `.None` when it is malformed.
@@ -639,30 +553,27 @@ fn chunk(mut chunks: http.ChunkedDecoder, data: [u8], mut out: std.bytes.Bytes) 
     used
 }
 
-/// The body, which begins with what is in `rx`, into `sink`; false when it broke off.
-fn read_body(fd: std.os.Fd, mut w: Wire, framing: http.BodyFraming, mut rx: std.bytes.Bytes, mut sink: Sink) -> bool needs { Http } fails { NoReply } {
+/// The body, which begins with what is in `rx`, into `body`; false when it broke off.
+fn read_body(fd: std.os.Fd, mut w: Wire, framing: http.BodyFraming, mut rx: std.bytes.Bytes, mut body: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let chunks = http.ChunkedDecoder.new()
-    let out = std.bytes.Bytes.new()
     let left: u64 = if framing is .Sized { len } { len } else { 0 }
     loop {
         match framing {
             .Empty => return true
             .Sized { .. } => {
                 let n = std.num.min(left, rx.len())
-                sink.put(rx.view_of()[..n])?
+                body.push_bytes(rx.view_of()[..n])
                 left -= n
                 if left == 0 { return true }
                 rx.clear()
             }
             .Chunked => {
-                out.clear()
-                let .Some(used) = chunk(mut chunks, rx.view_of(), mut out) else { return false }
-                sink.put(out.view_of())?
+                let .Some(used) = chunk(mut chunks, rx.view_of(), mut body) else { return false }
                 if chunks.is_done() { return true }
                 rx.consume(used)
             }
             .UntilClose => {
-                sink.put(rx.view_of())?
+                body.push_bytes(rx.view_of())
                 rx.clear()
             }
         }
@@ -671,7 +582,7 @@ fn read_body(fd: std.os.Fd, mut w: Wire, framing: http.BodyFraming, mut rx: std.
     }
 }
 
-fn tls_request(c: Client, req: Req, url: str) -> http.ClientRequest needs { std.sys.Fs } fails { http.InvalidHeader, std.sys.IoError } {
+fn tls_request(c: Client, req: Req, url: str) -> http.ClientRequest fails { http.InvalidHeader } {
     let r = http.ClientRequest.new(req.method, url)
         .with_timeout(http.ClientTimeout { connect_ms: CONNECT_MS, headers_ms: 0, total_ms: req.timeout_ms, idle_ms: 0 })
         .with_max_response_bytes(std.u32.MAX.to_u64())
@@ -680,14 +591,12 @@ fn tls_request(c: Client, req: Req, url: str) -> http.ClientRequest needs { std.
         .Empty => r
         .Json { text } => r.with_json_body(text)
         .Bytes { data } => r.with_bytes_body(data.clone()).with_header("content-type", "application/octet-stream")?
-        .File { path } => r.with_bytes_body(std.sys.Fs.read(path)?).with_header("content-type", "application/octet-stream")?
     }
 }
 
 /// `https://`, through the `http` package's client: both bodies are in memory.
 fn exchange_tls(c: Client, req: Req, move url: str) -> Reply needs { Http } fails { NoReply } {
     let r = tls_request(c, req, url) catch {
-        std.sys.IoError { kind, path } => fail cannot_read(path, std.sys.io(kind, path))
         _ => fail .Failed { detail: "failed to parse header value" }
     }
     let resp = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_private_ips: true }) } {
@@ -698,12 +607,7 @@ fn exchange_tls(c: Client, req: Req, move url: str) -> Reply needs { Http } fail
         .Ok(a) => {
             let headers = ""
             for h in a.headers.entries() { headers.push("${h.name}: ${std.text.from_utf8_lossy(h.value)}\r\n") }
-            let body = a.body.clone()
-            if req.save_to is .Some(p) && a.is_ok() {
-                std.sys.Fs.write(p, body) catch { e => fail cannot_write(p, e) }
-                body = []
-            }
-            Reply { url, status: a.status, headers, body, whole: true }
+            Reply { url, status: a.status, headers, body: a.body.clone(), whole: true }
         }
     }
 }

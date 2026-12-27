@@ -1,0 +1,76 @@
+/// Man pages, made from the command table: what clap_mangen 0.3 writes for the same commands.
+namespace lb.man
+
+/// The `lb(1)` page. Built at run time, so it never drifts from `--help`.
+pub fn root_page() -> str { page(lb.args.table(), true) }
+
+/// Every page: `lb.1` and one per visible subcommand, as (file name, text).
+pub fn all_pages() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    add_pages(lb.args.table(), mut out)
+    out
+}
+
+fn add_pages(c: lb.clap.Cmd, mut out: Vec<(str, str)>) {
+    if c.hide || c.bare { return }
+    for s in c.subs { add_pages(s, mut out) }
+    out.push(("${c.bin.replace(" ", "-")}.1", page(c, false)))
+}
+
+/// `s` as roff text.
+fn esc(s: str) -> str { s.replace("\\", "\\\\").replace("-", "\\-").replace("'", "\\*(Aq") }
+/// `s` as a line of its own.
+fn line(s: str) -> str { if s.starts_with(".") { "\\&${esc(s)}\n" } else { "${esc(s)}\n" } }
+fn bold(s: str) -> str { "\\fB${esc(s)}\\fR" }
+fn italic(s: str) -> str { "\\fI${esc(s)}\\fR" }
+
+/// `with_help`: list the `help` command too, as the page `lb man` prints does.
+fn page(c: lb.clap.Cmd, with_help: bool) -> str {
+    let title = c.bin.replace(" ", "-")
+    let version = if c.arg("version") is .Some(_) { lb.version.version() } else { "" }
+    let p = ".ie \\n(.g .ds Aq \\(aq\n.el .ds Aq '\n.TH $title 1  \"${c.name} $version\" \n"
+    p.push(".SH NAME\n${line("$title - ${c.about}")}")
+    p.push(".SH SYNOPSIS\n${bold(c.bin)} ")
+    let opts = lb.clap.options(c)
+    for o in opts {
+        p.push("[")
+        if !o.short.is_empty() { p.push("${bold("-${o.short}")}|") }
+        p.push("${bold("--${o.long}")}] ")
+    }
+    let pos: Option<lb.clap.Arg> = if c.pos() is .Some(i) { .Some(c.args[i].clone()) } else { .None }
+    if pos is .Some(a) { p.push("${header(a)} ") }
+    if !c.subs.is_empty() { p.push("<${italic("subcommands")}>") }
+    p.push("\n.SH DESCRIPTION\n${line(c.about)}.SH OPTIONS\n")
+    for o in opts {
+        p.push(".TP\n")
+        if !o.short.is_empty() { p.push("${bold("-${o.short}")}, ") }
+        p.push(bold("--${o.long}"))
+        if o.takes_value() { p.push(" ${italic("<${o.val}>")}") }
+        if !o.def.is_empty() { p.push(" ${esc("[default: ${o.def}]")}") }
+        p.push("\n${line(o.help)}${choices(o)}")
+    }
+    if pos is .Some(a) { p.push(".TP\n${header(a)}\n${line(a.help)}${choices(a)}") }
+    if !c.subs.is_empty() {
+        p.push(".SH SUBCOMMANDS\n")
+        for s in c.subs {
+            if s.hide || (s.bare && !with_help) { continue }
+            p.push(".TP\n${line("$title-${s.name}(1)")}${line(s.about)}")
+        }
+    }
+    p.push(".SH EXTRA\n")
+    for l in c.after.lines() { p.push(line(l)) }
+    if !version.is_empty() { p.push(".SH VERSION\n${line("v$version")}") }
+    p
+}
+
+/// A positional argument.
+fn header(a: lb.clap.Arg) -> str { if a.must { "<${italic(a.val)}>" } else { "[${italic(a.val)}]" } }
+
+fn choices(a: lb.clap.Arg) -> str {
+    if a.choices.is_empty() { return "" }
+    let out = if a.help.is_empty() { "" } else { ".br\n\n" }
+    out.push(".br\n\\fIPossible values:\\fR\n.RS 14\n")
+    for v in a.choices { out.push(".IP \\(bu 2\n${line(v)}") }
+    out.push(".RE\n")
+    out
+}

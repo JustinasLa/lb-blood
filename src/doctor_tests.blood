@@ -1,0 +1,27 @@
+namespace lb.doctor
+
+fn host(name: str, probed: bool, tools: Vec<str>) -> lb.api.HostInfo fails { std.json.Bad } {
+    let cores = if probed { "4" } else { "null" }
+    std.json.decode<lb.api.HostInfo>("{\"name\":\"$name\",\"ssh\":null,\"os\":\"linux\",\"status\":\"online\",\"enabled\":true,\"suspect\":false,\"cores\":$cores,\"slots\":null,\"reserve\":0,\"used\":0,\"running_jobs\":0,\"external\":0,\"free\":0,\"busy\":null,\"mem_free_mb\":null,\"load1\":null,\"uname\":null,\"tags\":[],\"tools\":${std.json.encode(tools)},\"last_error\":null,\"last_probe_secs_ago\":null}")?
+}
+
+test "notes tools no host has" {
+    let tools: Vec<str> = ["cargo", "node", "blender"]
+    let hs = [host("a", true, ["cargo", "node"])?, host("b", true, ["node"])?]
+    let .Some(c) = tools_check(hs, tools) else { fail std.NotFound {} }
+    assert c.ok
+    assert c.detail == "cargo on a; node on a,b; no host has blender (--requires blender fails with exit 76)"
+    assert c.fix is .Some(_)
+    let .Some(all) = tools_check(hs, tools[..2]) else { fail std.NotFound {} }
+    assert all.fix is .None
+    // Not probed yet.
+    assert tools_check([host("a", false, [])?], tools) is .None
+    assert tools_check(hs, []) is .None
+}
+
+test "units from an older lb" {
+    assert unit_problem(lb.assets.UNIT_TEMPLATE) is .None
+    let mixed = unit_problem(lb.assets.UNIT_TEMPLATE.replace("KillMode=process", "KillMode=mixed")) ?? ""
+    assert mixed.contains("KillMode=mixed")
+    assert (unit_problem("[Service]\n") ?? "").contains("no FileDescriptorStoreMax")
+}

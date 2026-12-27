@@ -91,7 +91,7 @@ test "a missing program names the host" {
         let e = try spawn(std.sys.command("/nonexistent/ssh"))
         match move e {
             .Ok(kid) => std.sys.IoChild.abort(move kid)
-            .Err(e) => { r = .Some(io_text(e)) }
+            .Err(e) => { r = .Some(lb.util.io_text(e)) }
         }
     }
     assert r == .Some("No such file or directory (os error 2)")

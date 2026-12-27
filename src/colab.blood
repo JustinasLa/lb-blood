@@ -1,0 +1,408 @@
+/// `lb colab`: lend Google Colab runtimes to lb as hosts.
+///
+/// A runtime can't take incoming ssh, so it calls in instead. The notebook cell starts sshd on the
+/// runtime and opens a reverse tunnel to this machine (`ssh -R 127.0.0.1:PORT:...`); the daemon then
+/// reaches the runtime at `root@127.0.0.1:PORT`. Everything is pinned with keys made here:
+///
+/// - `tunnel_key`: the runtime logs in here with it. authorized_keys limits it to opening the tunnel
+///   ports and running `tunnel-guard` (which only closes a stale tunnel an earlier runtime left on
+///   the same port).
+/// - `host_key`: the runtime's sshd host key, pinned in `known_hosts` under the alias `lb-colab`, so
+///   host key checking stays on.
+/// - `daemon_key`: the daemon logs in to the runtime with it.
+///
+/// The runtime gets the private halves through a Colab secret (`lb colab secret`), never through the
+/// notebook file.
+namespace lb.colab
+
+pub const RUNTIME_PY: str = lb.assets.COLAB_RUNTIME_PY
+pub const FIRST_PORT: u16 = 22001
+/// Comment on the tunnel key's authorized_keys line; marks the line as ours.
+pub const KEY_MARK: str = "loadbearer-colab-tunnel"
+const SECRET_NAME: str = "LB_COLAB"
+
+/// Where the runtimes dial in. Kept in `setup.json` in the colab dir.
+@derive(Eq, Show, std.Json)
+pub struct Dial {
+    /// Address of this machine as seen from Colab.
+    pub host: str
+    pub ssh_port: u16
+    /// Login on this machine for the tunnel key.
+    pub user: str
+    /// Colab host name -> tunnel port, sorted by name.
+    pub ports: Map<str, u16>
+}
+
+pub struct SetupOpts {
+    pub name: str
+    pub port: Option<u16> = .None
+    /// `HOST[:PORT]` the runtimes reach this machine at.
+    pub connect: Option<str> = .None
+    pub user: Option<str> = .None
+    pub authorized_keys: str
+    pub config_path: str
+}
+
+pub struct SetupReport {
+    pub dir: str
+    pub notebook: str
+    pub dial: Dial
+    pub port: u16
+    pub added_host: bool
+}
+
+fn io_fail(e: std.sys.IoError) -> lb.Fail { lb.Fail.new(lb.util.io_text(e)) }
+
+fn run_cmd(c: std.sys.Command) -> std.sys.Output needs { std.sys.Process } fails { lb.Fail } {
+    try { std.sys.Process.run_status(c)? } catch { e => fail io_fail(e).context("cannot run ${c.program}") }
+}
+
+fn ensure_key(dir: str, name: str, comment: str) needs { std.sys.Fs, std.sys.Process } fails { lb.Fail } {
+    let p = std.path.join(dir, name)
+    if lb.util.exists(p) { return }
+    let c = lb.util.cmd("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", comment.clone(), "-f", p.clone()])
+    c.stdout = .Inherit
+    c.stderr = .Inherit
+    if !lb.util.ok(run_cmd(c)?) { fail lb.Fail.new("ssh-keygen failed for $p") }
+}
+
+fn read_pub(dir: str, name: str) -> str needs { std.sys.Fs } fails { lb.Fail } {
+    let p = std.path.join(dir, "$name.pub")
+    read_text(p, p)?.trim()
+}
+
+/// The text at `p`; a failure reads `cannot read LABEL: why`.
+fn read_text(p: str, label: str) -> str needs { std.sys.Fs } fails { lb.Fail } {
+    try { std.sys.Fs.read_text(p)? } catch {
+        std.sys.IoError { path, kind } => fail io_fail(std.sys.io(kind, path)).context("cannot read $label")
+        std.Malformed { .. } => fail lb.Fail.new("cannot read $label: stream did not contain valid UTF-8")
+    }
+}
+
+/// `type base64` of a public key line (drops the comment).
+fn key_body(pub_line: str) -> str {
+    let words = std.text.split_whitespace(pub_line)
+    std.text.join(words.slice(0, std.num.min(words.len(), 2)), " ")
+}
+
+/// Write with mode 0600 (or `mode`) through a temp file and a rename.
+pub fn write_private(path: str, text: str, mode: u32) needs { std.sys.Fs, std.sys.Process } fails { lb.Fail } {
+    let tmp = std.path.with_extension(path, "lbtmp") ?? "$path.lbtmp"
+    try { lb.util.write_file(tmp, text, mode)? } catch { e => fail io_fail(e).context("cannot write $tmp") }
+    // The umask, or a left-over temp file, can have given it another mode.
+    lb.util.set_mode(tmp, mode)?
+    try { std.sys.Fs.rename(tmp, path)? } catch { e => fail io_fail(e).context("cannot write $path") }
+}
+
+const GUARD: str = r#"#!/bin/sh
+# loadbearer: the only command the Colab tunnel key may run (lb colab setup).
+# "evict PORT" closes a tunnel that an earlier Colab runtime left on PORT.
+set -f
+set -- $SSH_ORIGINAL_COMMAND
+if [ "$#" -ne 2 ] || [ "$1" != evict ]; then
+  echo "loadbearer tunnel key: only 'evict PORT' is allowed" >&2; exit 1
+fi
+case " {ports} " in *" $2 "*) ;; *) echo "port $2 is not a colab port" >&2; exit 1 ;; esac
+for p in $(ss -Htlnp "sport = :$2" 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u); do
+  case "$(cat /proc/$p/comm 2>/dev/null)" in sshd*) kill "$p" ;; esac
+done
+exit 0
+"#
+
+/// The forced command for the tunnel key.
+pub fn guard_script(ports: Vec<u16>) -> str {
+    let list: Vec<str> = []
+    for p in ports { list.push("$p") }
+    GUARD.replace("{ports}", std.text.join(list, " "))
+}
+
+/// authorized_keys line: the tunnel key may only listen on the colab ports on loopback and run the
+/// guard.
+///
+/// `port-forwarding` turns on local (-L) forwarding too, which would let a leaked key reach anything
+/// on this machine's loopback (such as the lb API). `permitopen` to privileged port 1, where nothing
+/// listens, closes that: an empty or port-0 permitopen makes sshd reject the whole key.
+pub fn tunnel_key_line(pub_line: str, ports: Vec<u16>, guard: str) -> str {
+    let opts: Vec<str> = ["restrict", "port-forwarding", "permitopen=\"127.0.0.1:1\""]
+    for p in ports { opts.push("permitlisten=\"127.0.0.1:$p\"") }
+    opts.push("command=\"$guard\"")
+    "${std.text.join(opts, ",")} ${key_body(pub_line)} $KEY_MARK"
+}
+
+/// Replace our line in an authorized_keys file, keeping every other line.
+pub fn merge_authorized_keys(existing: str, line: str) -> str {
+    let out: str = ""
+    for l in std.text.lines(existing) {
+        if !std.text.trim_end(l).ends_with(KEY_MARK) { out.push("$l\n") }
+    }
+    out.push("$line\n")
+    out
+}
+
+fn is_public(ip: std.sys.Ipv4Addr) -> bool {
+    let o = ip.octets()
+    let private = o[0] == 10 || (o[0] == 172 && o[1] >= 16 && o[1] < 32) || (o[0] == 192 && o[1] == 168)
+    let link_local = o[0] == 169 && o[1] == 254
+    let cgnat = o[0] == 100 && o[1] >= 64 && o[1] < 128
+    !(private || o[0] == 127 || link_local || cgnat)
+}
+
+/// First public IPv4 address of this machine, from `hostname -I`.
+fn guess_public_ip() -> Option<str> needs { std.sys.Process } {
+    let out = try { std.sys.Process.run_status(lb.util.cmd("hostname", ["-I"]))? } catch { std.sys.IoError { .. } => return .None }
+    for a in std.text.split_whitespace(out.stdout) {
+        let ip = try std.sys.Ipv4Addr.parse(a)
+        if ip is .Ok(v4) && is_public(v4) { return .Some(v4.text()) }
+    }
+    .None
+}
+
+/// A port, with the reasons Rust gives for a bad one.
+fn parse_port(s: str) -> u16 fails { lb.Fail } {
+    let digits = if s.len() > 1 && s.starts_with("+") { s[1..].clone() } else { s.clone() }
+    if digits.is_empty() { fail lb.Fail.new("cannot parse integer from empty string") }
+    let n: u64 = 0
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        if !std.text.is_ascii_digit(b) { fail lb.Fail.new("invalid digit found in string") }
+        n = n * 10 + (b - '0').to_u64()
+        if n > 65535 { fail lb.Fail.new("number too large to fit in target type") }
+    }
+    n.to_u16()
+}
+
+fn parse_connect(s: str) -> (str, u16) fails { lb.Fail } {
+    let h = s.clone()
+    let p: u16 = 22
+    let at = std.text.rfind(s, ":") ?? std.u64.MAX
+    if at != std.u64.MAX {
+        let head = s[..at].clone()
+        if !head.contains(":") || head.starts_with("[") {
+            h = std.text.trim_matches(head, "[]")
+            p = try { parse_port(s[at + 1..])? } catch { e => fail e.clone().context("bad port in --connect") }
+        }
+    }
+    let ok = !h.is_empty() && !h.starts_with("-")
+    for i in 0..h.len() {
+        let b = h.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '.' || b == '-' || b == ':') { ok = false }
+    }
+    if !ok { fail lb.Fail.new("--connect ${lb.debug_str(s)} is not a host name or address") }
+    (h, p)
+}
+
+/// This machine's ssh host keys as `host` will be seen from Colab.
+fn scan_host_keys(host: str, port: u16) -> str needs { std.sys.Process } fails { lb.Fail } {
+    let out = run_cmd(lb.util.cmd("ssh-keyscan", ["-T", "5", "-p", "$port", host.clone()]))?
+    let keys: str = ""
+    for l in std.text.lines(out.stdout) {
+        if !l.starts_with("#") && !l.trim().is_empty() { keys.push("$l\n") }
+    }
+    if keys.is_empty() {
+        fail lb.Fail.new("ssh-keyscan found no ssh server at $host:$port.\nFix: pass --connect with the address and port Colab can reach this machine's sshd at.")
+    }
+    keys
+}
+
+/// The same ports, sorted by host name.
+fn sorted(m: Map<str, u16>) -> Map<str, u16> {
+    let names = m.keys()
+    names.sort()
+    let out: Map<str, u16> = Map.new()
+    for n in names { out.insert(n.clone(), m.lookup(n) ?? 0) }
+    out
+}
+
+fn load_dial(dir: str) -> Option<Dial> needs { std.sys.Fs } {
+    let .Some(text) = lb.util.read_opt(std.path.join(dir, "setup.json")) else { return .None }
+    let d = try { std.json.decode<Dial>(text)? } catch { std.json.Bad { .. } => return .None }
+    d.ports = sorted(d.ports)
+    .Some(d)
+}
+
+/// The tunnel port for `o.name`: what the config says, `--port`, the one it had, or the next free one.
+fn pick_port(o: SetupOpts, cfg: lb.config.Config, ports: Map<str, u16>) -> u16 fails { lb.Fail } {
+    for h in cfg.hosts {
+        if h.name != o.name { continue }
+        let .Some(c) = h.colab else {
+            fail lb.Fail.new("host ${o.name} is already in the config and is not a colab host; pick another --name")
+        }
+        if o.port is .Some(w) && w != c.port {
+            fail lb.Fail.new("host ${o.name} already uses port ${c.port}; change it in the config first")
+        }
+        return c.port
+    }
+    if o.port is .Some(p) { return p }
+    if ports.lookup(o.name) is .Some(p) { return p }
+    let p = FIRST_PORT
+    while ports.values().contains(p) { p += 1 }
+    p
+}
+
+/// Where the runtimes dial: `--connect`, what the last setup used, or this machine's public address.
+fn pick_dial(o: SetupOpts, old: Option<Dial>, move ports: Map<str, u16>) -> Dial
+    needs { std.sys.Env, std.sys.Process } fails { lb.Fail } {
+    let host: str = ""
+    let ssh_port: u16 = 22
+    if o.connect is .Some(c) {
+        let (h, p) = parse_connect(c)?
+        host = h
+        ssh_port = p
+    } else if old is .Some(d) {
+        host = d.host.clone()
+        ssh_port = d.ssh_port
+    } else if guess_public_ip() is .Some(ip) {
+        host = ip.clone()
+    } else {
+        fail lb.Fail.new("cannot tell this machine's public address.\nFix: pass --connect HOST[:PORT] (where Colab can reach this machine's sshd).")
+    }
+    let user: str = ""
+    if o.user is .Some(u) {
+        user = u.clone()
+    } else if old is .Some(d) {
+        user = d.user.clone()
+    } else {
+        user = std.sys.Env.var("USER") ?? fail lb.Fail.new("USER is not set; pass --user: environment variable not found")
+    }
+    if !lb.config.is_safe_name(user) { fail lb.Fail.new("--user ${lb.debug_str(user)} is not valid") }
+    Dial { host, ssh_port, user, ports }
+}
+
+fn make_dir(p: str) needs { std.sys.Fs } fails { lb.Fail } {
+    try { std.sys.Fs.make_dir_all(p)? } catch { e => fail io_fail(e) }
+}
+
+/// Set up (or update) Colab host `name`. Idempotent.
+pub fn setup(o: SetupOpts) -> SetupReport needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { lb.Fail } {
+    if std.os.target() is .Windows {
+        fail lb.Fail.new("lb colab setup runs on the daemon's machine, which must be Linux")
+    }
+    let name = o.name
+    if !lb.config.is_safe_name(name) {
+        fail lb.Fail.new("host name ${lb.debug_str(name)} must use only [A-Za-z0-9_.-]")
+    }
+    let cfg_text = lb.util.read_opt(o.config_path) ?? ""
+    let cfg = try { lb.config.parse_at(cfg_text, o.config_path)? } catch { e => fail e.clone().context("in ${o.config_path}") }
+    let dir = cfg.colab_dir_for(o.config_path)
+    make_dir(dir)?
+    lb.util.set_mode(dir, 0o700)?
+    let old = load_dial(dir)
+
+    // Ports: the config's colab hosts, then this one.
+    let ports: Map<str, u16> = if old is .Some(d) { d.ports.clone() } else { Map.new() }
+    let added_host = true
+    for h in cfg.hosts {
+        if h.name == name { added_host = false }
+        if h.colab is .Some(c) { ports.insert(h.name.clone(), c.port) }
+    }
+    ports = sorted(ports)
+    let port = pick_port(o, cfg, ports)?
+    if port < 1024 { fail lb.Fail.new("--port must be 1024 or above") }
+    for other in ports.keys_view() {
+        if ports.lookup(other) == .Some(port) && other != name {
+            fail lb.Fail.new("port $port is already used by colab host $other")
+        }
+    }
+    ports.insert(name.clone(), port)
+    let dial = pick_dial(o, old, sorted(ports))?
+
+    ensure_key(dir, lb.config.COLAB_DAEMON_KEY, "loadbearer-daemon")?
+    ensure_key(dir, "host_key", lb.config.COLAB_HOST_KEY_ALIAS)?
+    ensure_key(dir, "tunnel_key", KEY_MARK)?
+    // Check the machine's sshd before touching authorized_keys.
+    let _ = scan_host_keys(dial.host, dial.ssh_port)?
+
+    let all_ports = dial.ports.values()
+    let guard = std.path.join(dir, "tunnel-guard")
+    write_private(guard, guard_script(all_ports), 0o700)?
+    write_private(std.path.join(dir, "known_hosts"),
+        "${lb.config.COLAB_HOST_KEY_ALIAS} ${key_body(read_pub(dir, "host_key")?)}\n", 0o600)?
+
+    let ak = o.authorized_keys
+    let ak_dir = std.path.parent(ak) ?? ""
+    if !lb.util.exists(ak_dir) {
+        // A bare file name has no parent to make: refused, as Rust's create_dir_all + chmod do.
+        if ak_dir.is_empty() { fail lb.Fail.new("No such file or directory (os error 2)") }
+        make_dir(ak_dir)?
+        lb.util.set_mode(ak_dir, 0o700)?
+    }
+    let before = lb.util.read_opt(ak) ?? ""
+    let line = tunnel_key_line(read_pub(dir, "tunnel_key")?, all_ports, guard)
+    write_private(ak, merge_authorized_keys(before, line), 0o600)?
+
+    write_private(std.path.join(dir, "setup.json"), std.json.encode_pretty(dial), 0o600)?
+    let notebook = std.path.join(dir, "loadbearer-colab.ipynb")
+    write_private(notebook, notebook_json(name), 0o644)?
+
+    if added_host {
+        let text = cfg_text.clone()
+        if !text.is_empty() && !text.ends_with("\n") { text.push("\n") }
+        text.push("\n# Google Colab runtime (added by `lb colab setup`): online while its notebook\n# cell runs; takes only jobs with --requires $name.\n[[host]]\nname = \"$name\"\ncolab = { port = $port }\n")
+        try { let _ = lb.config.parse_at(text, o.config_path)? } catch { e => fail e.clone().context("the new config would not parse") }
+        try { lb.util.make_parent(o.config_path)? } catch { e => fail io_fail(e) }
+        write_private(o.config_path, text, 0o600)?
+    }
+    SetupReport { dir, notebook, dial, port, added_host }
+}
+
+@derive(std.Json)
+priv struct Bundle {
+    v: u32
+    host: str
+    ssh_port: u16
+    user: str
+    ports: Map<str, u16>
+    tunnel_key: str
+    host_key: str
+    authorized_key: str
+    known_hosts: str
+}
+
+/// The value of the LB_COLAB Colab secret: base64 JSON with the keys the runtime needs. It holds
+/// private keys: paste it only into Colab Secrets.
+pub fn secret(config_path: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { lb.Fail } {
+    let cfg = lb.config.parse_at(lb.util.read_opt(config_path) ?? "", config_path)?
+    let dir = cfg.colab_dir_for(config_path)
+    let .Some(dial) = load_dial(dir) else { fail lb.Fail.new("Colab is not set up yet.\nFix: lb colab setup") }
+    let b = Bundle {
+        v: 1
+        host: dial.host.clone()
+        ssh_port: dial.ssh_port
+        user: dial.user.clone()
+        ports: dial.ports.clone()
+        tunnel_key: read_text(std.path.join(dir, "tunnel_key"), "tunnel_key")?
+        host_key: read_text(std.path.join(dir, "host_key"), "host_key")?
+        authorized_key: read_pub(dir, lb.config.COLAB_DAEMON_KEY)?
+        known_hosts: scan_host_keys(dial.host, dial.ssh_port)?
+    }
+    std.enc.base64_str(std.json.encode(b), .Standard)
+}
+
+/// `s` as a JSON list of its lines, each with its newline: how a notebook keeps text.
+fn lines_json(s: str) -> str {
+    let out: Vec<str> = []
+    for l in s.split("\n") { out.push("$l\n") }
+    // What follows the last newline is no line of its own when empty, and has no newline otherwise.
+    let last = out.pop() ?? ""
+    if last.len() > 1 { out.push(last[..last.len() - 1].clone()) }
+    std.json.encode(out)
+}
+
+/// A Colab notebook with one form cell that lends the runtime to lb.
+pub fn notebook_json(host: str) -> str {
+    let code = RUNTIME_PY.replace("HOST = \"colab\"", "HOST = ${std.json.encode(host.clone())}")
+    let intro = """
+        # loadbearer: lend this runtime to `lb`
+
+        1. **Runtime → Change runtime type**: pick a GPU (for renders) or a CPU runtime.
+        2. **Secrets** (key icon on the left): add `$SECRET_NAME` with the output of `lb colab secret` on your box, and switch on notebook access.
+        3. Run the cell below and keep this tab open. Jobs with `--requires $host` run here; the runtime is released after the idle time you set.
+
+        """
+    // Keys sorted, as Rust's `json!` writes them.
+    let cells = "[{\"cell_type\":\"markdown\",\"metadata\":{},\"source\":${lines_json(intro)}},{\"cell_type\":\"code\",\"execution_count\":null,\"metadata\":{\"cellView\":\"form\"},\"outputs\":[],\"source\":${lines_json(code)}}]"
+    let meta = r#"{"accelerator":"GPU","colab":{"name":"loadbearer-colab.ipynb","provenance":[]},"kernelspec":{"display_name":"Python 3","name":"python3"}}"#
+    let nb = "{\"cells\":$cells,\"metadata\":$meta,\"nbformat\":4,\"nbformat_minor\":0}"
+    // `nb` is JSON by construction, and the notebook test parses the result.
+    "${std.json.format_pretty(nb) ?? nb}\n"
+}

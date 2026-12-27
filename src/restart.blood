@@ -1,0 +1,184 @@
+/// `lb restart`: restart the daemon the cheap way, keeping running jobs (and, under the systemd
+/// unit, the `--secret` values of unfinished jobs), then report which running jobs the new daemon
+/// picked back up.
+namespace lb.restart
+
+/// How long the new daemon has to answer after the restart.
+const COME_BACK_SECS: u64 = 30
+const COME_BACK_NS: u64 = COME_BACK_SECS * 1_000_000_000
+
+/// How to restart the daemon that answers at the client's URL.
+@derive(Eq, Show)
+pub enum Plan {
+    /// It is the systemd unit's main process: `systemctl --user restart`.
+    Systemd
+    /// It is the unit's, but the unit was written by an older `lb` and a restart through it would
+    /// lose jobs or secrets.
+    OldUnit(str)
+    /// Not run by the unit (`lb serve` in a terminal, or another daemon): lb can't start it again,
+    /// so it says what to do.
+    Manual
+}
+
+/// `daemon_pid`: what the daemon says its pid is (`.None` from a daemon too old to say).
+/// `unit_pid`: the unit's `MainPID` while it runs, else `.None`. `unit_problem`: what
+/// [[lb.doctor.unit_problem]] says about the unit file.
+pub fn plan(daemon_pid: Option<u64>, unit_pid: Option<u64>, unit_problem: Option<str>) -> Plan {
+    let .Some(u) = unit_pid else { return .Manual }
+    if daemon_pid is .Some(d) && d != u { return .Manual }
+    if unit_problem is .Some(p) { .OldUnit(p.clone()) } else { .Systemd }
+}
+
+/// The running unit's main pid, if the unit is installed and running and a systemd user manager
+/// answers.
+fn unit_main_pid() -> Option<u64> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !(std.os.target() is .Linux) || !lb.util.exists(lb.doctor.unit_path()) { return .None }
+    let cmd = lb.util.cmd("systemctl", ["--user", "show", lb.init.UNIT_NAME.clone(), "--property=MainPID", "--value"])
+    cmd.stderr = .Null
+    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return .None }
+    if !lb.util.ok(out) { return .None }
+    let pid = std.num.parse_u64(out.stdout.trim()) ?? 0
+    if pid == 0 { .None } else { .Some(pid) }
+}
+
+@derive(std.Json)
+priv struct Report {
+    restarted: bool
+    via: str
+    @std.Json(omit_empty) version: Option<str> = .None
+    /// The new daemon's git commit, when it reports one.
+    @std.Json(omit_empty) build: Option<str> = .None
+    /// The jobs that were running when the old daemon stopped.
+    jobs: Vec<lb.api.RecoveredJob> = []
+    @std.Json(omit_empty) fix: Option<str> = .None
+}
+
+pub fn run(ctx: lb.cli.Ctx) -> i32 needs { std.sys.Host } fails { lb.cli.Fail } {
+    let unit_name = lb.init.UNIT_NAME
+    // The report says it when versions differ; skip the generic warning.
+    let c = ctx.client()?.with_reconnect(std.time.millis(0))
+    let unit_path = lb.doctor.unit_path()
+    let unit_installed = lb.util.exists(unit_path)
+    c.quiet_version_warning()
+    let h = try { c.health()? } catch {
+        e => {
+            let start = if unit_installed {
+                "systemctl --user start $unit_name"
+            } else {
+                "lb serve  # or `lb init --keep-config` to run it as a systemd user service"
+            }
+            fail lb.cli.Fail.new(lb.cli.exit.UNREACHABLE,
+                "$e\nNo daemon answers, so there is nothing to restart.\nFix: start it: $start")
+        }
+    }
+    let old_pid = lb.doctor.health_u64(h, "pid")
+    let old_started = lb.doctor.health_u64(h, "started_ms")
+    let problem: Option<str> = if lb.util.read_opt(unit_path) is .Some(u) { lb.doctor.unit_problem(u) } else { .None }
+    match plan(old_pid, unit_main_pid(), problem) {
+        .Manual => {
+            let pid = if old_pid is .Some(p) { "$p" } else { "?" }
+            let fix = "stop it with `kill $pid` (SIGTERM, which leaves its running jobs running) and run `lb serve` again; the new daemon picks the running jobs up, but queued jobs lose their --secret values. `lb init --keep-config` runs it as a systemd user service, which `lb restart` can restart and which keeps them"
+            if ctx.json {
+                lb.cli.print_json(Report { restarted: false, via: "manual", fix: .Some(fix) })
+                return lb.cli.exit.FAILED
+            }
+            fail lb.cli.Fail.new(lb.cli.exit.FAILED,
+                "the daemon at ${c.base()} (pid $pid) isn't run by the $unit_name systemd user service, so lb can't start it again.\nFix: $fix.")
+        }
+        .OldUnit(p) => fail lb.cli.Fail.new(lb.cli.exit.CONFIG,
+            "$p: it was installed by an older lb.\nFix: lb init --keep-config  # installs the current unit and restarts the daemon through it, keeping running jobs")
+        .Systemd => {}
+    }
+
+    if !ctx.json { std.sys.Stdio.eprintln("lb: restarting $unit_name.service; running jobs keep running") }
+    let out = try { std.sys.Process.run_status(lb.util.cmd("systemctl", ["--user", "restart", unit_name.clone()]))? } catch {
+        e => fail lb.cli.Fail.new(lb.cli.exit.FAILED, "cannot run systemctl: ${lb.util.io_text(e)}")
+    }
+    if !lb.util.ok(out) {
+        fail lb.cli.Fail.new(lb.cli.exit.FAILED,
+            "systemctl --user restart $unit_name failed: ${out.stderr.trim()}\nSee why: journalctl --user -u $unit_name -n 30")
+    }
+
+    let h = wait_for_new_daemon(c, old_pid, old_started)?
+    let version = lb.doctor.health_str(h, "version")
+    let build = lb.doctor.health_str(h, "build")
+    let jobs = wait_for_pickups(c)
+    let fix: Option<str> = .None
+    if lb.version.mismatch(version.clone() ?? "?", lb.version.Build.from_health(h)) is .Some(m) {
+        fix = .Some("$m: the unit starts another lb binary. `lb init --keep-config` points it at this one")
+    }
+    if ctx.json {
+        lb.cli.print_json(Report { restarted: true, via: "systemd", version, build, jobs, fix })
+    } else {
+        print_text(c, jobs)
+        if fix is .Some(f) { std.sys.Stdio.eprintln("lb: warning: $f") }
+    }
+    lb.cli.exit.OK
+}
+
+/// Wait until a daemon other than the old one answers. Returns its `/health`.
+fn wait_for_new_daemon(c: lb.client.Client, old_pid: Option<u64>, old_started: Option<u64>) -> std.json.Value
+    needs { std.sys.Host } fails { lb.cli.Fail } {
+    let give_up = std.sys.Clock.now() + COME_BACK_NS
+    loop {
+        let answer = try c.health()
+        if answer is .Ok(h) {
+            // `systemctl restart` returns once the old daemon is gone, so any answer is the new
+            // one; these only guard against a daemon that ignored the stop.
+            let same = old_started is .Some(_) && lb.doctor.health_u64(h, "started_ms") == old_started
+                && old_pid is .Some(_) && lb.doctor.health_u64(h, "pid") == old_pid
+            if !same { return h.clone() }
+        }
+        if std.sys.Clock.now() > give_up {
+            fail lb.cli.Fail.new(lb.cli.exit.UNREACHABLE,
+                "the daemon didn't answer at ${c.base()} within ${COME_BACK_SECS}s of the restart.\nSee why: journalctl --user -u ${lb.init.UNIT_NAME} -n 30")
+        }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+}
+
+/// Wait (up to `COME_BACK_SECS`) until the new daemon has reached the host of every job the old one
+/// left running, and return what became of them. A daemon without `/recovery` (another version)
+/// reports none.
+fn wait_for_pickups(c: lb.client.Client) -> Vec<lb.api.RecoveredJob> needs { std.sys.Host } {
+    let give_up = std.sys.Clock.now() + COME_BACK_NS
+    loop {
+        let got: Option<lb.api.Recovery> = try c.recovery()
+        let .Some(r) = got else { return [] }
+        let pending = false
+        for j in r.jobs { if j.state == lb.api.RecoverState.Pending { pending = true } }
+        if !pending || std.sys.Clock.now() > give_up { return r.jobs }
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+}
+
+fn plural(n: u64, one: str, many: str) -> str { "$n ${if n == 1 { one.clone() } else { many.clone() }}" }
+
+fn of(jobs: Vec<lb.api.RecoveredJob>, s: lb.api.RecoverState) -> Vec<lb.api.RecoveredJob> {
+    let out: Vec<lb.api.RecoveredJob> = []
+    for j in jobs { if j.state == s { out.push(j.clone()) } }
+    out
+}
+
+fn print_text(c: lb.client.Client, jobs: Vec<lb.api.RecoveredJob>) needs { std.sys.Host } {
+    if jobs.is_empty() {
+        lb.util.println("restarted; no jobs were running")
+    } else {
+        let picked = of(jobs, .PickedUp).len()
+        lb.util.println("restarted; picked up $picked of the ${plural(jobs.len(), "job", "jobs")} running")
+    }
+    for j in of(jobs, .Rerun) {
+        lb.util.println("  ${j.id} on ${j.host ?? "?"}: nothing of it was left there; it runs again from the start")
+    }
+    for j in of(jobs, .Lost) {
+        let job: Option<lb.api.Job> = try c.job(j.id)
+        let why = if job is .Some(k) { k.error.clone() ?? "now ${k.state.name()}" } else { "gone" }
+        lb.util.println("  ${j.id} on ${j.host ?? "?"}: nothing of it was left there and it can't run again: $why")
+    }
+    for j in of(jobs, .Unreachable) {
+        lb.util.println("  ${j.id} on ${j.host ?? "?"}: host unreachable; the daemon keeps trying (`lb cancel ${j.id}` gives up on it)")
+    }
+    for j in of(jobs, .Pending) {
+        lb.util.println("  ${j.id} on ${j.host ?? "?"}: still being picked up (`lb status ${j.id}`)")
+    }
+}

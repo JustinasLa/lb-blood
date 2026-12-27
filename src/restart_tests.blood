@@ -1,0 +1,13 @@
+namespace lb.restart
+
+test "restarts through systemd only its own daemon" {
+    assert plan(.Some(7), .Some(7), .None) == Plan.Systemd
+    // A daemon too old to give its pid: trust the running unit.
+    assert plan(.None, .Some(7), .None) == Plan.Systemd
+    // Another daemon (a terminal `lb serve`, a test) answers at the URL.
+    assert plan(.Some(8), .Some(7), .None) == Plan.Manual
+    // No unit, or it isn't running.
+    assert plan(.Some(7), .None, .None) == Plan.Manual
+    assert plan(.None, .None, .Some("old")) == Plan.Manual
+    assert plan(.Some(7), .Some(7), .Some("old")) == Plan.OldUnit("old")
+}

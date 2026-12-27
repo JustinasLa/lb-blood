@@ -1,5 +1,23 @@
 namespace lb.snapshot
 
+pub struct Snapshot {
+    /// The snapshot commit's id.
+    pub commit: str
+    /// A git pack with every object the commit needs.
+    pub pack: Vec<u8>
+    /// Where `dir` is inside the repository ("" at the top), with a `/` at the end.
+    pub prefix: str
+    /// The repository's top directory.
+    pub top: str
+}
+
+/// Snapshot the working tree of the git repository that contains `dir`.
+pub fn take(dir: str) -> Snapshot needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { lb.Fail } {
+    let p = prepare(dir)?
+    let bytes = pack(p.top, p.commit, .None)?
+    Snapshot { commit: p.commit.clone(), pack: move bytes, prefix: p.prefix.clone(), top: p.top.clone() }
+}
+
 /// A repository in `dir` with committed, staged, changed, untracked and ignored files. Other
 /// modules' tests use it too.
 pub fn test_repo(dir: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { lb.Fail, std.sys.IoError } {

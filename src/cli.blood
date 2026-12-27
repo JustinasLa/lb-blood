@@ -1,0 +1,1232 @@
+/// Exit codes that mean the same for every command.
+namespace lb.cli.exit
+
+pub const OK: i32 = 0
+pub const FAILED: i32 = 1
+pub const USAGE: i32 = 2
+pub const UNREACHABLE: i32 = 69
+pub const NO_HOST: i32 = 76
+pub const CONFIG: i32 = 78
+pub const TIMED_OUT: i32 = 124
+pub const CANCELLED: i32 = 130
+pub const LOST: i32 = 255
+
+/// What each `lb` command does. The command line itself is in args.blood and clap.blood.
+namespace lb.cli
+
+/// Bytes of a job's output that the JSON carries.
+const OUTPUT_TAIL: u64 = 64 * 1024
+
+/// Error with a fixed exit code.
+@derive(Eq)
+pub struct Fail {
+    pub code: i32
+    pub msg: str
+}
+
+impl std.Show for Fail {
+    fn show(f: Fail, mut out: str) { out.push(f.msg) }
+}
+
+pub fn Fail.new(code: i32, move msg: str) -> Fail { Fail { code, msg } }
+
+/// A client error with its exit code (`From<ClientError>` in Rust).
+pub fn Fail.of(e: lb.client.ClientError) -> Fail {
+    let code = match e {
+        .Unreachable { .. } => lb.cli.exit.UNREACHABLE
+        .Api { code, .. } => if code == "no_eligible_host" { lb.cli.exit.NO_HOST } else if code == "unauthorized" { lb.cli.exit.CONFIG } else { lb.cli.exit.FAILED }
+        .Other { .. } => lb.cli.exit.FAILED
+    }
+    Fail.new(code, "$e")
+}
+
+pub struct Ctx {
+    pub json: bool
+    pub config_path: str
+    pub url: Option<str>
+    pub token: Option<str>
+}
+
+/// Config if the file exists; `.None` otherwise. A broken file is an error.
+pub fn Ctx.load_config(ctx: Ctx) -> Option<lb.config.Config> needs { std.sys.Env, std.sys.Fs } fails { Fail } {
+    if !lb.util.exists(ctx.config_path) { return .None }
+    try { .Some(lb.config.load(ctx.config_path)?) } catch {
+        e => fail Fail.new(lb.cli.exit.CONFIG, "config error: $e\nFix: correct ${ctx.config_path} (see `lb doctor`).")
+    }
+}
+
+pub fn Ctx.client(ctx: Ctx) -> lb.client.Client needs { std.sys.Env, std.sys.Fs } fails { Fail } {
+    let cfg = ctx.load_config()? ?? lb.config.Config {}
+    let url = if ctx.url is .Some(u) { u.clone() } else { "http://${dial_addr(cfg.listen)}" }
+    let token = if ctx.token is .Some(t) { Option.Some(t.clone()) } else { cfg.token.clone() }
+    lb.client.Client.new(url, token)
+}
+
+/// Where to reach a daemon that listens on `listen`: every address means this machine.
+fn dial_addr(listen: str) -> str {
+    for any in ["0.0.0.0:", "[::]:"] {
+        if listen.starts_with(any) { return "127.0.0.1:${listen[any.len()..]}" }
+    }
+    // As Rust's client does, an IPv6 address goes in without brackets.
+    listen.replace("[", "").replace("]", "")
+}
+
+/// Print to stdout. When that fails (a full disk, a closed pipe) nothing after it makes sense: end with
+/// the exit code of the original, which panics there.
+fn out(s: str) needs { std.sys.Process, std.sys.Stdio } {
+    std.sys.Stdio.write_out_no_sigpipe(s) catch {
+        e => {
+            eprintln("lb: failed printing to stdout: ${lb.util.io_text(e)}")
+            std.sys.Process.exit(101)
+        }
+    }
+}
+
+fn println(s: str) needs { std.sys.Process, std.sys.Stdio } { out("$s\n") }
+fn eprintln(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_err_bytes_no_sigpipe("$s\n") ?? () }
+
+/// Pretty JSON and a newline on stdout.
+pub fn print_json<T: std.Json>(v: T) needs { std.sys.Process, std.sys.Stdio } { println(std.json.encode_pretty(v)) }
+
+/// `dir/name` as Rust's `Path::join` makes it: nothing is tidied up.
+fn join_path(dir: str, name: str) -> str {
+    if name.starts_with("/") || dir.is_empty() { return name.clone() }
+    if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" }
+}
+
+// ---- Arguments ----
+
+/// The options that every command which starts jobs has.
+pub struct JobOpts {
+    base: lb.api.JobSpec
+    here: bool
+    out_dir: Option<str>
+}
+
+fn size_of(m: lb.clap.Matches, id: str) -> Option<u64> fails { lb.Fail } {
+    if m.str(id) is .Some(v) { .Some(lb.args.parse_size(v)?) } else { .None }
+}
+
+fn secs_of(m: lb.clap.Matches, id: str) -> Option<u64> fails { lb.Fail } {
+    if m.str(id) is .Some(v) { .Some(lb.args.parse_duration(v)?) } else { .None }
+}
+
+fn u32_of(m: lb.clap.Matches, id: str) -> Option<u32> fails { lb.Fail } {
+    if m.str(id) is .Some(v) { .Some(lb.args.parse_int(v, 4294967295)?.to_u32()) } else { .None }
+}
+
+/// `pairs` as a map in the order of its keys; the last value of a key counts.
+fn sorted(pairs: Vec<(str, str)>) -> Map<str, str> {
+    let last: Map<str, str> = Map.new()
+    for (k, v) in pairs { last.insert(k.clone(), v.clone()) }
+    let keys = [k.clone() for k in last.keys_view()]
+    keys.sort()
+    let all: Map<str, str> = Map.new()
+    for k in keys { all.insert(k.clone(), last.get(k) ?? "") }
+    all
+}
+
+/// The job options in `m`. The parser has checked the values, so this fails only when the
+/// environment changed since.
+pub fn JobOpts.of(m: lb.clap.Matches) -> JobOpts needs { std.sys.Env } fails { lb.Fail } {
+    let base = lb.api.JobSpec.of("")
+    base.name = m.str("name")
+    base.cpus = u32_of(m, "cpus")?
+    if m.str("gpus") is .Some(v) { base.gpus = .Some(lb.api.Gpus { n: lb.args.parse_gpus(v)? }) }
+    base.mem_mb = size_of(m, "mem")?
+    base.gpu_mem_mb = size_of(m, "gpu_mem")?
+    base.require = m.all("requires")
+    let env: Vec<(str, str)> = []
+    for v in m.all("env") { env.push(lb.args.parse_env(v)?) }
+    base.env = sorted(env)
+    let secrets: Vec<(str, str)> = []
+    for v in m.all("secret") { secrets.push(lb.args.parse_secret(v)?) }
+    if !secrets.is_empty() { base.secrets = .Some(lb.api.Secrets { vars: sorted(secrets) }) }
+    base.repo = m.str("repo")
+    base.rev = m.str("rev")
+    base.cache_key = m.str("cache_key")
+    base.out = m.all("out")
+    base.timeout_secs = secs_of(m, "timeout")?
+    base.queue_timeout_secs = secs_of(m, "queue_timeout")?
+    base.retries = u32_of(m, "retries")?
+    if m.str("priority") is .Some(v) {
+        for p in lb.api.PRIORITIES { if p.name() == v { base.priority = .Some(p) } }
+    }
+    JobOpts { base, here: m.flag("here"), out_dir: m.str("out_dir") }
+}
+
+pub fn JobOpts.spec(o: JobOpts, move command: str) -> lb.api.JobSpec { lb.api.JobSpec { command, ..o.base.clone() } }
+
+/// Arguments of `lb init`.
+pub struct InitArgs {
+    pub host: Vec<lb.init.HostArg> = []
+    pub local_name: Option<str> = .None
+    pub no_local: bool = false
+    pub yes: bool = false
+    pub force: bool = false
+    pub keep_config: bool = false
+    pub no_service: bool = false
+}
+
+pub fn InitArgs.of(m: lb.clap.Matches) -> InitArgs fails { lb.Fail } {
+    let host: Vec<lb.init.HostArg> = []
+    for v in m.all("host") { host.push(lb.init.parse_host_arg(v)?) }
+    InitArgs {
+        host, local_name: m.str("local_name"), no_local: m.flag("no_local"), yes: m.flag("yes"),
+        force: m.flag("force"), keep_config: m.flag("keep_config"), no_service: m.flag("no_service"),
+    }
+}
+
+/// Arguments of `lb setup-agents`.
+pub struct SetupArgs {
+    pub target: Vec<str> = []
+    pub dry_run: bool = false
+    pub list: bool = false
+}
+
+pub fn SetupArgs.of(m: lb.clap.Matches) -> SetupArgs {
+    SetupArgs { target: m.all("target"), dry_run: m.flag("dry_run"), list: m.flag("list") }
+}
+
+// ---- Entry point ----
+
+@derive(std.Json)
+struct ErrorOut { error: str, exit_code: i32 }
+
+/// Print `f` where the caller looks for errors.
+fn report(json: bool, f: Fail) needs { std.sys.Process, std.sys.Stdio } {
+    if json { print_json(ErrorOut { error: f.msg.clone(), exit_code: f.code }) } else { eprintln("lb: ${f.msg}") }
+}
+
+/// Run the command `m` asks for. Returns the process exit code.
+pub fn run_cli(m: lb.clap.Matches) -> i32 needs { std.sys.Host, std.sys.FsSys, std.tasks.Tasks, lb.secretstore.Sys, lb.server.Sock } {
+    let ctx = Ctx {
+        json: m.flag("json")
+        config_path: m.str("config") ?? lb.config.default_config_path()
+        url: m.str("url")
+        token: m.str("token")
+    }
+    try { command(ctx, m)? } catch {
+        Fail { code, msg } => { report(ctx.json, Fail { code, msg: msg.clone() }); code }
+        lb.Fail { msg } => { report(ctx.json, Fail.new(lb.cli.exit.FAILED, msg.clone())); lb.cli.exit.FAILED }
+        e => {
+            let f = Fail.of(e)
+            report(ctx.json, f)
+            f.code
+        }
+    }
+}
+
+@derive(std.Json)
+struct GuideOut { guide: str }
+
+fn command(ctx: Ctx, m: lb.clap.Matches) -> i32 needs { std.sys.Host, std.sys.FsSys, std.tasks.Tasks, lb.secretstore.Sys, lb.server.Sock } fails { Fail, lb.Fail, lb.client.ClientError } {
+    match m.path[0] {
+        "serve" => serve(ctx)?
+        "init" => lb.init.run(ctx, InitArgs.of(m)?)?
+        "restart" => lb.restart.run(ctx)?
+        "run" => run(ctx, m)?
+        "batch" => batch(ctx, m)?
+        "shard" => shard(ctx, m)?
+        "each" => each(ctx, m)?
+        "status" => status(ctx, m)?
+        "hosts" => hosts(ctx)?
+        "logs" => logs(ctx, m)?
+        "fetch" => fetch(ctx, m)?
+        "cancel" => cancel(ctx, m.all("ids"))?
+        "drain" => set_host(ctx, m.str("host") ?? "", false)?
+        "enable" => set_host(ctx, m.str("host") ?? "", true)?
+        "guide" => {
+            if ctx.json { print_json(GuideOut { guide: GUIDE.clone() }) } else { out(GUIDE) }
+            lb.cli.exit.OK
+        }
+        "doctor" => lb.doctor.run(ctx)
+        "setup-agents" => lb.agents.run(ctx, SetupArgs.of(m))?
+        "colab" => colab(ctx, m)?
+        "completions" => {
+            out(completions(m.str("shell") ?? ""))
+            lb.cli.exit.OK
+        }
+        _ => man(ctx, m.str("dir"))?
+    }
+}
+
+/// `shell`'s completion script for `lb`. Host names and job ids are not completed: they live in the
+/// daemon.
+pub fn completions(shell: str) -> str { lb.complete.script(shell) }
+
+/// The `lb(1)` man page. Built at run time, so a prebuilt binary carries its own page and it never
+/// drifts from `--help`.
+pub fn man_page() -> str { lb.man.root_page() }
+
+/// Write `lb.1` and one `lb-<command>.1` page per visible subcommand into `dir`.
+pub fn man_pages_to(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    for (name, text) in lb.man.all_pages() { lb.util.write_file(join_path(dir, name), text, 0o666)? }
+}
+
+@derive(std.Json)
+struct DirOut { dir: str }
+
+fn man(ctx: Ctx, dir: Option<str>) -> i32 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Fail } {
+    let .Some(dir) = dir else {
+        out(man_page())
+        return lb.cli.exit.OK
+    }
+    try { man_pages_to(dir)? } catch {
+        e => fail Fail.new(lb.cli.exit.FAILED, "cannot write man pages: ${lb.util.io_text(e)}")
+    }
+    if ctx.json { print_json(DirOut { dir: dir.clone() }) } else { println("wrote man pages to $dir") }
+    lb.cli.exit.OK
+}
+
+// ---- Colab ----
+
+@derive(std.Json)
+struct ColabOut { added_host: bool, connect: str, dir: str, name: str, notebook: str, port: u16, user: str }
+
+@derive(std.Json)
+struct SecretOut { name: str, value: str }
+
+@derive(std.Json)
+struct NotebookOut { notebook: str }
+
+fn colab(ctx: Ctx, m: lb.clap.Matches) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Fail, lb.Fail } {
+    let name = m.str("name") ?? ""
+    match m.path[1] {
+        "setup" => {
+            let keys = m.str("authorized_keys") ?? ""
+            let port: Option<u16> = if m.str("port") is .Some(v) { .Some(lb.args.parse_int(v, 65535)?.to_u16()) } else { .None }
+            let r = lb.colab.setup(lb.colab.SetupOpts {
+                name: name.clone(), port, connect: m.str("connect"), user: m.str("user"),
+                authorized_keys: lb.config.expand_tilde(keys), config_path: ctx.config_path.clone(),
+            })?
+            if ctx.json {
+                print_json(ColabOut {
+                    name, port: r.port, dir: r.dir.clone(), notebook: r.notebook.clone(),
+                    connect: "${r.dial.host}:${r.dial.ssh_port}", user: r.dial.user.clone(), added_host: r.added_host,
+                })
+                return lb.cli.exit.OK
+            }
+            println("Colab host $name set up: runtimes dial ${r.dial.user}@${r.dial.host}:${r.dial.ssh_port} and land on 127.0.0.1:${r.port}.")
+            println("- keys and files: ${r.dir}\n- $keys: the tunnel key may only open its port and close a stale tunnel")
+            if r.added_host { println("- added [[host]] $name to ${ctx.config_path}") }
+            println("\nNext:\n  1. lb restart\n  2. Open ${r.notebook} in Colab (File > Upload notebook) and pick a GPU or CPU runtime.\n  3. In Colab Secrets (key icon) add LB_COLAB = the output of `lb colab secret`, with notebook access on.\n  4. Run the cell, then: lb run --requires $name --gpus 1 -- nvidia-smi")
+        }
+        "secret" => {
+            let value = lb.colab.secret(ctx.config_path)?
+            if ctx.json { print_json(SecretOut { name: "LB_COLAB", value }) } else { println(value) }
+        }
+        _ => {
+            let output = m.str("output") ?? ""
+            if !lb.config.is_safe_name(name) { fail Fail.new(lb.cli.exit.USAGE, "bad host name ${lb.debug_str(name)}") }
+            try { lb.util.write_file(output, lb.colab.notebook_json(name), 0o666)? } catch {
+                e => fail Fail.new(lb.cli.exit.FAILED, "cannot write $output: ${lb.util.io_text(e)}")
+            }
+            if ctx.json { print_json(NotebookOut { notebook: output }) } else { println("wrote $output") }
+        }
+    }
+    lb.cli.exit.OK
+}
+
+fn serve(ctx: Ctx) -> i32 needs { std.sys.Host, std.tasks.Tasks, lb.secretstore.Sys, lb.server.Sock } fails { Fail } {
+    if std.os.target() is .Windows {
+        fail Fail.new(lb.cli.exit.USAGE, "lb serve (the daemon) needs Linux; on Windows run it in WSL or on another machine.\nFix: point this client at it with --url or LB_URL (and --token or LB_TOKEN).")
+    }
+    let .Some(cfg) = ctx.load_config()? else {
+        fail Fail.new(lb.cli.exit.CONFIG, "no config at ${ctx.config_path}.\nFix: run `lb init` to write one.")
+    }
+    let (least, colour) = lb.log.from_env()
+    provide { lb.log.Out(least, colour) } {
+        try { lb.server.serve(cfg)? } catch { e => fail Fail.new(lb.cli.exit.CONFIG, "$e") }
+    }
+    lb.cli.exit.OK
+}
+
+// ---- Jobs ----
+
+/// Exit code for a finished job.
+pub fn job_exit_code(j: lb.api.Job) -> i32 {
+    match j.state {
+        .Succeeded => lb.cli.exit.OK
+        .Failed => j.exit_code ?? lb.cli.exit.FAILED
+        .Cancelled => lb.cli.exit.CANCELLED
+        .TimedOut => lb.cli.exit.TIMED_OUT
+        .Error => if j.error_kind == .Some("no_eligible_host") { lb.cli.exit.NO_HOST } else { lb.cli.exit.LOST }
+        .Queued | .Running => lb.cli.exit.FAILED
+    }
+}
+
+/// A job as printed by --json: the job plus duration and (optionally) output.
+@derive(std.Json)
+struct JobOut {
+    @std.Json(flatten: true) job: lb.api.Job
+    /// Always present, unlike `spec.priority`.
+    priority: lb.api.Priority
+    duration_secs: Option<f64>
+    @std.Json(omit_empty) output: Option<str> = .None
+    /// `--out` files copied back, as local paths.
+    @std.Json(omit_empty) out_files: Vec<str> = []
+}
+
+fn JobOut.new(j: lb.api.Job, output: Option<str>) -> JobOut {
+    JobOut { job: j.clone(), priority: j.spec.prio(), duration_secs: j.duration_secs(), output: output.clone() }
+}
+
+/// Copy a finished job's `--out` files into `dir`; returns the local paths.
+fn fetch_out(json: bool, c: lb.client.Client, job: lb.api.Job, dir: str) -> Vec<str> needs { lb.client.Http } fails { Fail, lb.client.ClientError } {
+    let id = job.id
+    if job.out_bytes is .None {
+        if !json && !job.spec.out.is_empty() && job.exit_code is .Some(_) {
+            eprintln("lb: job $id sent no --out files back (see `lb logs $id`)")
+        }
+        return []
+    }
+    let .Some(tar) = c.out(id)? else {
+        fail Fail.new(lb.cli.exit.FAILED, "the --out files of job $id are gone from the daemon (already fetched, or older than a day)")
+    }
+    let x = try { lb.outfiles.extract(tar, dir)? } catch {
+        e => fail Fail.new(lb.cli.exit.FAILED, "cannot unpack the --out files of job $id: $e")
+    }
+    c.delete_out(id) ?? ()
+    for s in x.skipped { eprintln("lb: skipped $s") }
+    if !json { eprintln("lb: copied ${x.files.len()} file(s) (${fmt_bytes(x.bytes)}) from job $id to $dir") }
+    [join_path(dir, f) for f in x.files]
+}
+
+/// [[fetch_out]] with every error as a [[Fail]].
+fn try_fetch_out(json: bool, c: lb.client.Client, job: lb.api.Job, dir: str) -> Result<Vec<str>, Fail> needs { lb.client.Http } {
+    try { .Ok(fetch_out(json, c, job, dir)?) } catch {
+        Fail { code, msg } => .Err(Fail { code, msg: msg.clone() })
+        e => .Err(Fail.of(e))
+    }
+}
+
+@derive(std.Json)
+struct FetchOut { id: str, out_files: Vec<str> }
+
+fn fetch(ctx: Ctx, m: lb.clap.Matches) -> i32 needs { std.sys.Host } fails { Fail, lb.client.ClientError } {
+    let c = ctx.client()?
+    let job = c.wait(m.str("id") ?? "")?
+    let files = fetch_out(ctx.json, c, job, m.str("out_dir") ?? ".")?
+    if ctx.json { print_json(FetchOut { id: job.id.clone(), out_files: files.clone() }) }
+    if files.is_empty() { fail Fail.new(lb.cli.exit.FAILED, "job ${job.id} has no --out files to fetch") }
+    lb.cli.exit.OK
+}
+
+/// Job output goes to stdout, or to stderr when stdout carries the JSON.
+fn emit(json: bool, bytes: [u8]) needs { std.sys.Stdio } {
+    if json { std.sys.Stdio.write_err_bytes_no_sigpipe(bytes) ?? () } else { std.sys.Stdio.write_out_no_sigpipe(bytes) ?? () }
+}
+
+fn tail(bytes: Vec<u8>) -> str { std.text.from_utf8_lossy(bytes[bytes.len().saturating_sub(OUTPUT_TAIL)..]) }
+
+/// Append `data` to `kept`. Past `most` bytes only the tail stays: that is all the JSON shows.
+fn keep_tail(mut kept: Vec<u8>, data: [u8], most: u64) {
+    kept.push_bytes(data)
+    if kept.len() > most { kept.drop_front(kept.len() - OUTPUT_TAIL) }
+}
+
+fn read_all_log(c: lb.client.Client, id: str) -> Vec<u8> needs { lb.client.Http } fails { lb.client.ClientError } {
+    let kept: Vec<u8> = []
+    let off: u64 = 0
+    loop {
+        let chunk = c.log(id, off)?
+        keep_tail(mut kept, chunk.data, 4 * OUTPUT_TAIL)
+        off = chunk.next_offset
+        if chunk.data.is_empty() { return kept }
+    }
+}
+
+/// `x` as Rust's `{:.N}` prints it.
+fn fixed(x: f64, decimals: u64) -> str { std.text.fmt_f64_fixed_ties_even(x, decimals) }
+
+/// `x` as Rust's `{:02.0}` prints it.
+fn two(x: f64) -> str {
+    let s = fixed(x, 0)
+    if s.len() < 2 { "0$s" } else { s }
+}
+
+fn fmt_secs(s: Option<f64>) -> str {
+    let .Some(s) = s else { return "-" }
+    if s < 60.0 { return "${fixed(s, 1)}s" }
+    let (big, small, a, b): (f64, f64, str, str) = if s < 3600.0 { (60.0, 1.0, "m", "s") } else { (3600.0, 60.0, "h", "m") }
+    let n = (s / big).floor()
+    "${fixed(n, 0)}$a${two((s - n * big) / small)}$b"
+}
+
+fn fmt_bytes(n: u64) -> str {
+    if n < 1 << 10 { return "$n B" }
+    if n < 1 << 20 { "${fixed(n.to_f64() / 1024.0, 1)} KB" } else { "${fixed(n.to_f64() / 1048576.0, 1)} MB" }
+}
+
+/// `--here`: snapshot the working tree, upload it once and point every job at it.
+fn send_here(ctx: Ctx, c: lb.client.Client, o: JobOpts, mut specs: Vec<lb.api.JobSpec>) needs { std.sys.Host, std.sys.FsSys } fails { Fail, lb.client.ClientError } {
+    if !o.here { return }
+    let cwd = try { std.sys.cwd()? } catch {
+        e => fail Fail.new(lb.cli.exit.FAILED, "cannot read the current directory: ${lb.util.io_text(e)}")
+    }
+    let prep = try { lb.snapshot.prepare(cwd)? } catch { e => fail Fail.new(lb.cli.exit.USAGE, "$e") }
+    // Snapshots change with every edit; keep LB_CACHE per local repository.
+    let key = "here-${lb.script.repo_key(prep.top)}"
+    let short = prep.commit[..12].clone()
+    match c.check_snapshot(prep.commit, .Some(key.clone()))? {
+        .Exists => if !ctx.json { eprintln("lb: using cached snapshot $short (unchanged)") }
+        .Missing { base } => {
+            if !send_delta(ctx, c, prep, base, key)? {
+                let pack = try { lb.snapshot.pack(prep.top, prep.commit, .None)? } catch { e => fail Fail.new(lb.cli.exit.USAGE, "$e") }
+                if !ctx.json { eprintln("lb: sending working tree as snapshot $short (${fmt_bytes(pack.len())})") }
+                c.upload_snapshot(prep.commit, move pack, .None, .Some(key.clone()))?
+            }
+        }
+    }
+    let sub = prep.prefix.clone()
+    while sub.ends_with("/") { sub = sub[..sub.len() - 1].clone() }
+    for s in mut specs {
+        s.snapshot = .Some(prep.commit.clone())
+        s.cwd = if sub.is_empty() { .None } else { .Some(sub.clone()) }
+        if s.cache_key is .None { s.cache_key = .Some(key.clone()) }
+    }
+}
+
+/// Send only what changed since the daemon's snapshot `base`. False when that isn't possible.
+fn send_delta(ctx: Ctx, c: lb.client.Client, prep: lb.snapshot.Prepared, base: Option<str>, key: str) -> bool needs { std.sys.Host } fails { lb.client.ClientError } {
+    let .Some(b) = base else { return false }
+    if b == prep.commit { return false }
+    let pack = try { lb.snapshot.pack(prep.top, prep.commit, base)? } catch { lb.Fail { .. } => return false }
+    let len = pack.len()
+    let sent = try { c.upload_snapshot(prep.commit, move pack, base, .Some(key.clone()))?; true } catch {
+        e => if e is .Api { status, .. } && status == 409 { false } else { fail e.clone() }
+    }
+    if sent && !ctx.json { eprintln("lb: sending working tree as snapshot ${prep.commit[..12]} (${fmt_bytes(len)} delta)") }
+    sent
+}
+
+// ---- Ctrl-C ----
+
+/// How [[follow]] and [[on_ctrl_c]] tell each other what goes on.
+struct Phase {
+    /// Whether Ctrl-C still cancels the jobs.
+    following: Atomic<bool>
+    /// Everything is over.
+    ended: Atomic<bool>
+}
+
+/// Follow `jobs` until they end; Ctrl-C cancels them. `many` is the command that sent them, or
+/// `.None` for `lb run`.
+fn follow(ctx: Ctx, c: lb.client.Client, o: JobOpts, jobs: Vec<lb.api.Job>, quiet: bool, many: Option<Many>) -> i32 needs { std.sys.Host, std.tasks.Tasks } fails { Fail } {
+    let deaf = "cannot listen for Ctrl-C"
+    // Before any thread starts: they all have to hold the signal back.
+    let sig = try { std.sys.Signals.open([std.sys.Signal.Int])? } catch { e => fail Fail.new(lb.cli.exit.FAILED, "$deaf: ${lb.util.io_text(e)}") }
+    let r: Result<i32, Fail> = try { .Ok(follow_beside(ctx, c, o, jobs, quiet, many, sig)?) } catch {
+        Fail { code, msg } => .Err(Fail { code, msg: msg.clone() })
+        e => .Err(Fail.new(lb.cli.exit.FAILED, "$deaf: ${lb.util.io_text(e)}"))
+    }
+    std.sys.Signals.close(move sig) ?? ()
+    match r { .Ok(code) => code, .Err(f) => fail f.clone() }
+}
+
+/// Listen for Ctrl-C on this thread (signals can't be read on another) and follow the jobs on one
+/// beside it.
+fn follow_beside(ctx: Ctx, c: lb.client.Client, o: JobOpts, jobs: Vec<lb.api.Job>, quiet: bool, many: Option<Many>, sig: std.sys.SignalWatcher) -> i32 needs { std.sys.Host, std.tasks.Tasks } fails { Fail, std.sys.IoError } {
+    let phase = Phase { following: Atomic.new(true), ended: Atomic.new(false) }
+    let p = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut p) ?? () }
+    if std.sys.Signals.poll_fd(sig) is .Some(fd) {
+        std.sys.Poll.register(mut p, fd.raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    }
+    let waker = p.waker(std.sys.WAKE_TOKEN)?
+    let r = scope {
+        let t = fork {
+            let r: Result<i32, Fail> = try { .Ok(if many is .Some(k) { follow_many(ctx, c, o, jobs, quiet, k, phase)? } else { follow_run(ctx, c, o, jobs[0].id, phase)? }) } catch { e => .Err(Fail.of(e)) }
+            phase.ended.store(true, .Release)
+            waker.wake()
+            r
+        }
+        listen(ctx, c, jobs, many is .None, sig, phase, mut p) ?? ()
+        std.tasks.Task.join_ok(move t)
+    }
+    std.sys.Waker.release(move waker)
+    match r { .Ok(code) => code, .Err(f) => fail f.clone() }
+}
+
+/// Act on Ctrl-C until the jobs are over. `one`: a second Ctrl-C ends `lb` at once.
+fn listen(ctx: Ctx, c: lb.client.Client, jobs: Vec<lb.api.Job>, one: bool, sig: std.sys.SignalWatcher, phase: Phase, mut p: std.sys.Poller) needs { std.sys.Host } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = []
+    let hits: u64 = 0
+    while !phase.ended.load(.Acquire) {
+        let _ = std.sys.Poll.wait(mut p, mut events, .None)?
+        while std.sys.Signals.try_recv(sig)? is .Some(_) {
+            // As in the original, Ctrl-C does nothing once the jobs ended by themselves.
+            if hits == 0 && !phase.following.load(.Acquire) { continue }
+            hits += 1
+            if !one {
+                if hits == 1 {
+                    eprintln("lb: cancelling ${jobs.len()} jobs")
+                    for j in jobs { let _ = try c.cancel(j.id) }
+                }
+            } else if hits == 1 {
+                eprintln("lb: cancelling job ${jobs[0].id} (Ctrl-C again to stop waiting)")
+                if (try c.cancel(jobs[0].id)) is .Err(e) {
+                    let f = Fail.of(e)
+                    report(ctx.json, f)
+                    std.sys.Process.exit((f.code & 255).to_u8())
+                }
+            } else {
+                eprintln("lb: stopped waiting; job ${jobs[0].id} may still be stopping")
+                std.sys.Process.exit((lb.cli.exit.CANCELLED & 255).to_u8())
+            }
+        }
+    }
+}
+
+// ---- lb run ----
+
+fn run(ctx: Ctx, m: lb.clap.Matches) -> i32 needs { std.sys.Host, std.sys.FsSys, std.tasks.Tasks } fails { Fail, lb.Fail, lb.client.ClientError } {
+    let o = JobOpts.of(m)?
+    let c = ctx.client()?
+    let specs: Vec<lb.api.JobSpec> = [o.spec(std.text.join(m.all("cmd"), " "))]
+    send_here(ctx, c, o, mut specs)?
+    let job = c.submit(specs[0])?
+    if m.flag("detach") {
+        if ctx.json { print_json(JobOut.new(job, .None)) } else { println(job.id) }
+        return lb.cli.exit.OK
+    }
+    if !ctx.json { eprintln("lb: job ${job.id} queued") }
+    follow(ctx, c, o, [job], false, .None)?
+}
+
+/// Print a job's output as it comes, then how it ended.
+fn follow_run(ctx: Ctx, c: lb.client.Client, o: JobOpts, id: str, phase: Phase) -> i32 needs { lb.client.Http, std.sys.Process } fails { lb.client.ClientError } {
+    let off: u64 = 0
+    let state = "queued"
+    loop {
+        // The daemon answers as soon as there is output or the state changes.
+        let chunk = c.log_wait(id, off, lb.api.MAX_WAIT_MS, .Some(state.clone()))?
+        if chunk.state is .Some(new) && new != state {
+            if !ctx.json && new == "running" && chunk.host is .Some(h) { eprintln("lb: job $id running on $h") }
+            state = new.clone()
+        }
+        if !chunk.data.is_empty() { emit(ctx.json, chunk.data) }
+        off = chunk.next_offset
+        if chunk.done { break }
+    }
+    phase.following.store(false, .Release)
+    let job = c.wait(id)?
+    let code = job_exit_code(job)
+    let out_files: Vec<str> = []
+    if !o.base.out.is_empty() {
+        match try_fetch_out(ctx.json, c, job, o.out_dir.clone() ?? ".") {
+            .Ok(files) => out_files = files.clone()
+            .Err(f) => {
+                eprintln("lb: ${f.msg}")
+                if code == lb.cli.exit.OK { code = f.code }
+            }
+        }
+    }
+    if ctx.json {
+        let shown = JobOut.new(job, .Some(tail(read_all_log(c, id)?)))
+        shown.out_files = out_files
+        print_json(shown)
+    } else {
+        eprintln("lb: ${job_summary(job)}")
+    }
+    code
+}
+
+/// A job's state for tables: `reconnecting` is a running job whose host the daemon is reconnecting
+/// to (`state` stays `running` in JSON).
+fn state_label(j: lb.api.Job) -> str {
+    if j.state is .Running && j.reconnecting_since is .Some(_) { "reconnecting" } else { j.state.name() }
+}
+
+fn job_summary(j: lb.api.Job) -> str needs { std.sys.Clock } {
+    let host = j.host.clone() ?? "-"
+    let s = "job ${j.id} on $host: ${j.state.name()}"
+    if j.state is .Running && j.reconnecting_since is .Some(t) {
+        s.push(" (lost its connection to $host; reconnecting for ${secs_since(t)}")
+        if j.reconnecting_until is .Some(until) {
+            s.push(", gives up on it there in ${time_left(until)} and runs the job again elsewhere")
+        }
+        s.push(")")
+    }
+    if j.exit_code is .Some(c) { s.push(" (exit $c, ${fmt_secs(j.duration_secs())})") }
+    if j.error is .Some(e) { s.push(": $e") }
+    s
+}
+
+fn secs_since(ms: u64) -> str needs { std.sys.Clock } { fmt_secs(.Some(lb.api.now_ms().saturating_sub(ms).to_f64() / 1000.0)) }
+
+/// Time from now until `until` (unix ms): `23m05s`, `0.0s` once it passed.
+fn time_left(until: u64) -> str needs { std.sys.Clock } { fmt_secs(.Some((until.saturating_sub(lb.api.now_ms()) / 1000).to_f64())) }
+
+// ---- lb batch, shard, each ----
+
+const NOT_UTF8: str = "stream did not contain valid UTF-8"
+
+fn read_lines(path: str) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { Fail } {
+    let what = if path == "-" { "stdin" } else { path }
+    let text = try {
+        if path == "-" { std.bytes.to_str(std.sys.Stdio.read_all_bytes(std.u64.MAX)?.view_of())? } else { std.sys.Fs.read_text(path)? }
+    } catch {
+        std.Malformed { .. } => fail Fail.new(lb.cli.exit.FAILED, "cannot read $what: $NOT_UTF8")
+        e => fail Fail.new(lb.cli.exit.FAILED, "cannot read $what: ${lb.util.io_text(e)}")
+    }
+    let lines: Vec<str> = []
+    for l in std.text.lines(text) {
+        let l = l.trim()
+        if !l.is_empty() && !l.starts_with("#") { lines.push(l) }
+    }
+    lines
+}
+
+fn batch(ctx: Ctx, m: lb.clap.Matches) -> i32 needs { std.sys.Host, std.sys.FsSys, std.tasks.Tasks } fails { Fail, lb.Fail, lb.client.ClientError } {
+    let o = JobOpts.of(m)?
+    let lines = read_lines(m.str("file") ?? "")?
+    if lines.is_empty() { fail Fail.new(lb.cli.exit.USAGE, "the batch file has no commands") }
+    let c = ctx.client()?
+    let specs = [o.spec(l.clone()) for l in lines]
+    send_here(ctx, c, o, mut specs)?
+    submit_and_wait(ctx, c, o, specs, m.flag("quiet"), .Batch)?
+}
+
+fn shard(ctx: Ctx, m: lb.clap.Matches) -> i32 needs { std.sys.Host, std.sys.FsSys, std.tasks.Tasks } fails { Fail, lb.Fail, lb.client.ClientError } {
+    let o = JobOpts.of(m)?
+    let c = ctx.client()?
+    let n = u32_of(m, "shards")? ?? free_shards(o, c)?
+    if n == 0 { fail Fail.new(lb.cli.exit.USAGE, "-n must be at least 1") }
+    let cmd = std.text.join(m.all("cmd"), " ")
+    let group = "shard-${lb.api.now_ms()}"
+    let specs: Vec<lb.api.JobSpec> = []
+    for i in 0..n {
+        let s = o.spec(cmd.clone())
+        s.shard = .Some(i)
+        s.shards = .Some(n)
+        s.group = .Some(group.clone())
+        specs.push(s)
+    }
+    if !ctx.json { eprintln("lb: $n shards") }
+    send_here(ctx, c, o, mut specs)?
+    submit_and_wait(ctx, c, o, specs, m.flag("quiet"), .Shard)?
+}
+
+/// `--auto`: as many shards as have room right now.
+fn free_shards(o: JobOpts, c: lb.client.Client) -> u32 needs { std.sys.Host } fails { Fail, lb.client.ClientError } {
+    let d = lb.scheduler.Demand.of(o.base, [])
+    let n: u32 = 0
+    for h in c.hosts()? {
+        if !takes(h, o.base.require) { continue }
+        let views = [gpu_view(g) for g in h.gpus]
+        let by_mem: u64 = if d.mem_mb == 0 { 4294967295 } else { std.num.min(mem_room(h) / d.mem_mb, 4294967295) }
+        n += std.num.min(std.num.min(h.free / d.cpus, lb.scheduler.gpu_jobs_fit(views, d)), by_mem.to_u32())
+    }
+    if n == 0 {
+        fail Fail.new(lb.cli.exit.NO_HOST, "no room on matching hosts right now (free slots, and GPUs or memory if asked for).\nFix: pass -n N to queue N shards anyway, or check `lb hosts`.")
+    }
+    n
+}
+
+/// RAM a `--mem` job can count on there now (what the scheduler checks).
+fn mem_room(h: lb.api.HostInfo) -> u64 { (h.mem_free_mb ?? 0).saturating_sub(h.mem_reserved_mb) }
+
+/// A GPU as the scheduler sees it, from `lb hosts` data.
+fn gpu_view(g: lb.api.GpuInfo) -> lb.scheduler.GpuView {
+    lb.scheduler.GpuView {
+        vendor: g.vendor
+        mem_mb: g.mem_mb
+        free: g.state == "free"
+        open: g.state == "free" || g.state == "shared"
+        share_used: (g.share_used * lb.scheduler.WHOLE_GPU.to_f64()).round().to_u32()
+        mem_room_mb: g.mem_room_mb ?? g.mem_mb
+    }
+}
+
+/// Would `h` take a job with these `requires` (tags and dedicated opt-in)?
+fn takes(h: lb.api.HostInfo, require: Vec<str>) -> bool {
+    let opted = h.opt_in.is_empty()
+    for t in require {
+        if !h.tags.contains(t) { return false }
+        if h.opt_in.contains(t) { opted = true }
+    }
+    opted
+}
+
+fn each(ctx: Ctx, m: lb.clap.Matches) -> i32 needs { std.sys.Host, std.sys.FsSys, std.tasks.Tasks } fails { Fail, lb.Fail, lb.client.ClientError } {
+    let o = JobOpts.of(m)?
+    let c = ctx.client()?
+    let cmd = std.text.join(m.all("cmd"), " ")
+    let specs: Vec<lb.api.JobSpec> = []
+    let skipped: Vec<str> = []
+    for h in c.hosts()? {
+        if h.status is .Online && h.enabled && takes(h, o.base.require) {
+            let s = o.spec(cmd.clone())
+            s.require.push(h.name.clone())
+            specs.push(s)
+        } else {
+            skipped.push(h.name.clone())
+        }
+    }
+    if specs.is_empty() {
+        fail Fail.new(lb.cli.exit.NO_HOST, "no online, enabled host matches.\nFix: check `lb hosts` (offline hosts are skipped; `lb enable HOST` undoes a drain).")
+    }
+    if !ctx.json && !skipped.is_empty() {
+        eprintln("lb: skipping ${std.text.join(skipped, ", ")} (offline, drained, not matching or dedicated)")
+    }
+    send_here(ctx, c, o, mut specs)?
+    submit_and_wait(ctx, c, o, specs, m.flag("quiet"), .Each)?
+}
+
+/// The command that sent several jobs.
+@derive(Copy)
+enum Many { Batch, Shard, Each }
+
+/// What a job is called in the output.
+fn Many.label(k: Many, i: u64, j: lb.api.Job) -> str {
+    match k { .Batch => "$i", .Shard => "shard $i", .Each => j.host.clone() ?? "" }
+}
+
+/// Where a job puts its `--out` files: its own subdir of `--out-dir`, so jobs never overwrite each
+/// other's files.
+fn Many.out_dir(k: Many, o: JobOpts, i: u64, j: lb.api.Job) -> str {
+    let sub = match k {
+        .Batch => "job-$i"
+        .Shard => "shard-$i"
+        .Each => if j.spec.require.is_empty() { "" } else { j.spec.require[j.spec.require.len() - 1].clone() }
+    }
+    join_path(o.out_dir.clone() ?? ".", sub)
+}
+
+@derive(std.Json)
+struct Summary {
+    ok: bool
+    total: u64
+    succeeded: u64
+    jobs: Vec<SummaryJob>
+}
+
+@derive(std.Json)
+struct SummaryJob {
+    index: u64
+    id: str
+    host: Option<str>
+    state: lb.api.JobState
+    exit_code: Option<i32>
+    duration_secs: Option<f64>
+    @std.Json(omit_empty) shard: Option<u32>
+    command: str
+    @std.Json(omit_empty) error: Option<str>
+    output: str
+    /// `--out` files copied back, as local paths.
+    @std.Json(omit_empty) out_files: Vec<str>
+}
+
+/// One of the jobs [[submit_and_wait]] follows.
+struct Followed {
+    job: lb.api.Job
+    offset: u64 = 0
+    /// Output that has no newline yet.
+    partial: Vec<u8> = []
+    output: Vec<u8> = []
+    done: bool = false
+    out_files: Vec<str> = []
+}
+
+/// Submit jobs, stream their output with a `[label@host]` prefix, wait for all of them and print a
+/// summary.
+fn submit_and_wait(ctx: Ctx, c: lb.client.Client, o: JobOpts, specs: Vec<lb.api.JobSpec>, quiet: bool, k: Many) -> i32 needs { std.sys.Host, std.tasks.Tasks } fails { Fail, lb.client.ClientError } {
+    // One request: either every job is queued or none is.
+    let jobs = c.submit_many(specs)?
+    follow(ctx, c, o, jobs, quiet, .Some(k))?
+}
+
+fn follow_many(ctx: Ctx, c: lb.client.Client, o: JobOpts, jobs: Vec<lb.api.Job>, quiet: bool, k: Many, phase: Phase) -> i32 needs { lb.client.Http, std.sys.Process, std.tasks.Tasks } fails { lb.client.ClientError } {
+    let all: Vec<Followed> = []
+    let index: Map<str, u64> = Map.new()
+    for j in jobs {
+        index.insert(j.id.clone(), all.len())
+        all.push(Followed { job: j.clone() })
+    }
+    let out_failed = false
+    loop {
+        let pending = [lb.api.WatchItem { id: f.job.id.clone(), offset: f.offset } for f in all if !f.done]
+        if pending.is_empty() { break }
+        // The daemon answers as soon as any of them has output or finishes.
+        let news = c.watch(move pending, lb.api.MAX_WAIT_MS)?
+        let to_fetch: Vec<(u64, str)> = []
+        for u in news.updates {
+            let .Some(i) = index.get_cloned(u.id) else { continue }
+            follow_update(ctx, quiet, k, i, mut all[i], u)
+            if u.done && !o.base.out.is_empty() { to_fetch.push((i, k.out_dir(o, i, u.job))) }
+        }
+        if to_fetch.is_empty() { continue }
+        let got = std.tasks.par_map(to_fetch, |t: (u64, str)| -> Result<Vec<str>, Fail> { try_fetch_out(ctx.json, c, all[t.0].job, t.1) })
+        for n in 0..to_fetch.len() {
+            match got[n] {
+                .Ok(files) => all[to_fetch[n].0].out_files = files.clone()
+                .Err(f) => {
+                    eprintln("lb: ${f.msg}")
+                    out_failed = true
+                }
+            }
+        }
+    }
+    phase.following.store(false, .Release)
+    let succeeded = all.count({ f => f.job.state is .Succeeded })
+    let ok = succeeded == all.len() && !out_failed
+    if ctx.json { print_json(summary(all, ok, succeeded)) } else { print_summary(all, succeeded, k) }
+    if ok { lb.cli.exit.OK } else { lb.cli.exit.FAILED }
+}
+
+/// Take in what the daemon said about one job, and print its new output.
+fn follow_update(ctx: Ctx, quiet: bool, k: Many, i: u64, mut f: Followed, u: lb.api.WatchUpdate) needs { std.sys.Stdio } {
+    let data = std.enc.base64_decode_vec(u.data, .Standard) ?? []
+    f.offset = u.next_offset
+    f.job = u.job.clone()
+    keep_tail(mut f.output, data, 2 * OUTPUT_TAIL)
+    f.done = f.done || u.done
+    if quiet { return }
+    f.partial.push_bytes(data)
+    let lines = take_lines(line_prefix(k.label(i, f.job), f.job.host), mut f.partial, u.done)
+    if !lines.is_empty() { emit(ctx.json, lines) }
+}
+
+fn summary(all: Vec<Followed>, ok: bool, succeeded: u64) -> Summary {
+    let jobs: Vec<SummaryJob> = []
+    for f in all {
+        let j = f.job
+        jobs.push(SummaryJob {
+            index: jobs.len()
+            id: j.id.clone()
+            host: j.host.clone()
+            state: j.state
+            exit_code: j.exit_code
+            duration_secs: j.duration_secs()
+            shard: j.spec.shard
+            command: j.spec.command.clone()
+            error: j.error.clone()
+            output: tail(f.output)
+            out_files: f.out_files.clone()
+        })
+    }
+    Summary { ok, total: all.len(), succeeded, jobs }
+}
+
+fn print_summary(all: Vec<Followed>, succeeded: u64, k: Many) needs { std.sys.Process, std.sys.Stdio } {
+    let rows: Vec<Vec<str>> = []
+    let hosts: Vec<str> = []
+    for f in all {
+        let j = f.job
+        let host = j.host.clone() ?? "-"
+        rows.push([k.label(rows.len(), j), j.id.clone(), host.clone(), j.state.name(), exit_cell(j), fmt_secs(j.duration_secs()), truncate(j.spec.command, 60)])
+        hosts.push(host)
+    }
+    eprintln("")
+    print_table(["#", "JOB", "HOST", "STATE", "EXIT", "TIME", "COMMAND"], rows)
+    hosts.sort()
+    let spread = ""
+    let at: u64 = 0
+    while at < hosts.len() {
+        let n: u64 = 1
+        while at + n < hosts.len() && hosts[at + n] == hosts[at] { n += 1 }
+        spread.push(" ${hosts[at]}=$n")
+        at += n
+    }
+    println("$succeeded/${all.len()} succeeded; per host:$spread")
+}
+
+fn exit_cell(j: lb.api.Job) -> str { if j.exit_code is .Some(c) { "$c" } else { "-" } }
+
+/// `[shard 3@pc] ` or just `[pc] ` when the label is the host.
+fn line_prefix(label: str, host: Option<str>) -> str {
+    if host is .Some(h) && h != label { "[$label@$h] " } else { "[$label] " }
+}
+
+/// Take the complete lines out of `buf` (with `flush_all` also the rest), each with `prefix`.
+fn take_lines(prefix: str, mut buf: Vec<u8>, flush_all: bool) -> Vec<u8> {
+    let lines: Vec<u8> = []
+    let start: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(buf, start, buf.len(), '\n')
+        if end >= buf.len() { break }
+        lines.push_str(prefix)
+        lines.push_bytes(buf[start..end + 1])
+        start = end + 1
+    }
+    buf.drop_front(start)
+    if flush_all && !buf.is_empty() {
+        lines.push_str(prefix)
+        lines.push_bytes(buf)
+        lines.push_byte('\n')
+        buf.clear()
+    }
+    lines
+}
+
+fn truncate(s: str, n: u64) -> str {
+    let one_line = s.replace("\n", " ")
+    if one_line.char_count() <= n { return one_line }
+    let kept = ""
+    let left = n - 1
+    for c: u32 in one_line.chars() {
+        if left == 0 { break }
+        kept.push_scalar(c)
+        left -= 1
+    }
+    "$kept…"
+}
+
+fn print_table(header: Vec<str>, rows: Vec<Vec<str>>) needs { std.sys.Process, std.sys.Stdio } { out(table_text(header, rows)) }
+
+fn table_text(header: Vec<str>, rows: Vec<Vec<str>>) -> str {
+    let widths = [h.char_count() for h in header]
+    for r in rows { for i in 0..r.len() { widths[i] = std.num.max(widths[i], r[i].char_count()) } }
+    let text = table_line(header, widths)
+    for r in rows { text.push(table_line(r, widths)) }
+    text
+}
+
+fn table_line(cells: Vec<str>, widths: Vec<u64>) -> str {
+    let line = ""
+    for i in 0..cells.len() {
+        line.push(cells[i])
+        if i + 1 < cells.len() { line.push(" ".repeat(widths[i] - cells[i].char_count() + 2)) }
+    }
+    "${std.text.trim_end(line)}\n"
+}
+
+// ---- lb status ----
+
+fn status(ctx: Ctx, m: lb.clap.Matches) -> i32 needs { std.sys.Host } fails { Fail, lb.client.ClientError } {
+    let c = ctx.client()?
+    if m.str("id") is .Some(id) {
+        let j = c.job(id)?
+        if ctx.json { print_json(JobOut.new(j, .None)) } else { print_job(j) }
+        return lb.cli.exit.OK
+    }
+    let all = m.flag("all")
+    let jobs = if all { c.jobs()? } else { c.last_jobs(30)? }
+    if !all && jobs.len() > 30 { jobs.drop_front(jobs.len() - 30) }
+    if ctx.json {
+        print_json([JobOut.new(j, .None) for j in jobs])
+        return lb.cli.exit.OK
+    }
+    if jobs.is_empty() {
+        println("no jobs yet; try `lb run -- 'uname -a'`")
+        return lb.cli.exit.OK
+    }
+    // The priority column only shows up when some job isn't normal.
+    let prio = jobs.any({ j => !(j.spec.prio() is .Normal) })
+    let header: Vec<str> = ["JOB", "STATE"]
+    if prio { header.push("PRIO") }
+    for h in ["HOST", "EXIT", "TIME", "AGE", "NAME/COMMAND"] { header.push(h.clone()) }
+    let rows: Vec<Vec<str>> = []
+    for j in jobs {
+        let row: Vec<str> = [j.id.clone(), state_label(j)]
+        if prio { row.push(if j.spec.prio() is .Normal { "-" } else { j.spec.prio().name() }) }
+        row.push(j.host.clone() ?? "-")
+        row.push(exit_cell(j))
+        row.push(fmt_secs(j.duration_secs()))
+        row.push(secs_since(j.submitted_at))
+        row.push(truncate(j.spec.name.clone() ?? j.spec.command.clone(), 60))
+        rows.push(row)
+    }
+    print_table(header, rows)
+    for j in jobs {
+        if j.state is .Running && j.reconnecting_since is .Some(_) && j.reconnecting_until is .Some(until) {
+            println("${j.id}: ${j.host.clone() ?? "its host"} can't be reached; lb waits ${time_left(until)} more for it, then runs the job again elsewhere (`lb cancel ${j.id}` gives up on it now)")
+        }
+    }
+    lb.cli.exit.OK
+}
+
+/// One job in detail.
+fn print_job(j: lb.api.Job) needs { std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    println(job_summary(j))
+    println("command: ${j.spec.command}")
+    println("attempts: ${j.attempts} (${std.text.join(j.hosts_tried, ", ")})")
+    let reruns = j.restart_reruns ?? 0
+    if reruns > 0 {
+        println("restart reruns: $reruns (ran again after a daemon restart found it gone; not counted against --retries)")
+    }
+    if !(j.spec.prio() is .Normal) { println("priority: ${j.spec.prio().name()}") }
+    if j.spec.repo is .Some(r) { println("repo: $r @ ${j.spec.rev.clone() ?? "HEAD"}") }
+    if j.spec.secrets is .Some(s) && s.vars.len() > 0 {
+        let names = ["$k=${lb.api.SECRET_MASK}" for k in s.vars.keys_view()]
+        names.sort()
+        println("secrets: ${std.text.join(names, " ")}")
+    }
+}
+
+// ---- lb hosts ----
+
+fn hosts(ctx: Ctx) -> i32 needs { std.sys.Host } fails { Fail, lb.client.ClientError } {
+    let c = ctx.client()?
+    let hs = c.hosts()?
+    if ctx.json {
+        print_json(hs)
+        return lb.cli.exit.OK
+    }
+    let health = try c.health()
+    let others = hs.any({ h => !h.fallback })
+    let rows = [host_row(h, others) for h in hs]
+    print_table("HOST STATUS OS CORES SLOTS USED FREE BUSY MEM_FREE DISK_FREE GPU TOOLS NOTE".split(" "), rows)
+    if health is .Ok(h) && h.get_view("state_dir") is .Some(d) && h.get_view("state_dir_free_mb") is .Some(f) {
+        if d.as_str() is .Some(dir) && f.as_u64() is .Some(free) { println("daemon state dir $dir: ${gb(.Some(free))} free") }
+    }
+    lb.cli.exit.OK
+}
+
+fn or_dash(n: Option<u32>) -> str { if n is .Some(n) { "$n" } else { "-" } }
+
+/// `others`: some host isn't a fallback.
+fn host_row(h: lb.api.HostInfo, others: bool) -> Vec<str> needs { std.sys.Clock } {
+    let slots = or_dash(h.slots)
+    if h.slots is .Some(_) && h.reserve > 0 { slots.push("(-${h.reserve})") }
+    [
+        h.name.clone(), h.status.name(), h.os.clone(), or_dash(h.cores), slots, "${h.used}", "${h.free}",
+        if h.busy is .Some(b) { fixed(b, 1) } else { "-" },
+        mem_cell(h), gb(h.disk_free_mb), gpu_cell(h),
+        if h.tools.is_empty() { "-" } else { std.text.join(h.tools, ",") },
+        std.text.join(notes(h, others), "; "),
+    ]
+}
+
+fn plural(n: u64) -> str { if n == 1 { "" } else { "s" } }
+
+fn notes(h: lb.api.HostInfo, others: bool) -> Vec<str> needs { std.sys.Clock } {
+    let note: Vec<str> = []
+    if !h.enabled { note.push("drained") }
+    if h.suspect { note.push("suspect") }
+    if h.session_mode == .Some("per-job") { note.push("new ssh session per job (shell can't stay open)") }
+    if h.disk_low { note.push("low disk (${gb(h.disk_free_mb)} free, under min_free_disk_mb): no new jobs") }
+    if !h.waiting_jobs.is_empty() {
+        let n = h.waiting_jobs.len()
+        let s = "$n running job${plural(n)} can't reach it"
+        let first: Option<u64> = .None
+        for w in h.waiting_jobs { if w.until is .Some(t) { first = .Some(std.num.min(first ?? t, t)) } }
+        if first is .Some(until) { s.push(" (the first runs elsewhere in ${time_left(until)})") }
+        note.push(s)
+    }
+    if !h.left_behind.is_empty() { note.push("old attempt of ${std.text.join(h.left_behind, ", ")} killed once it answers") }
+    if h.gpus.any({ g => g.state == "busy" }) { note.push("GPU busy with other work") }
+    for g in h.gpus {
+        if g.state != "shared" { continue }
+        let s = "GPU ${g.index} shared by ${g.shared_jobs} job${plural(g.shared_jobs.to_u64())} (${fixed(g.share_used * 100.0, 0)}% held"
+        if g.mem_room_mb is .Some(_) { s.push(", ${gb(g.mem_room_mb)} free") }
+        s.push(")")
+        note.push(s)
+    }
+    if h.overloaded { note.push(overload_note(h)) }
+    if h.external > 0 { note.push("${h.external} core${plural(h.external.to_u64())} busy with other work") }
+    if h.colab && !(h.status is .Online) {
+        note.push("no Colab runtime connected (run the lb notebook in Colab)")
+    } else if h.last_error is .Some(e) {
+        note.push(truncate(e, 70))
+    }
+    if !h.opt_in.is_empty() { note.push("only for --requires ${std.text.join(h.opt_in, "|")}") }
+    if h.fallback && others { note.push("used after the other hosts") }
+    note
+}
+
+/// `overloaded: load 17 on 8 cores, 94% CPU pressure`.
+fn overload_note(h: lb.api.HostInfo) -> str {
+    let s = "overloaded: load ${fmt_load(h.load1 ?? 0.0)} on ${h.cores ?? 0} cores"
+    if h.cpu_pressure is .Some(p) { s.push(", ${fixed(p, 0)}% CPU pressure") }
+    s
+}
+
+/// A load average without needless decimals: `17`, `8.5`.
+fn fmt_load(l: f64) -> str { fixed(l, if l >= 10.0 { 0 } else { 1 }) }
+
+/// MB as `12.3G`, or `-`.
+fn gb(mb: Option<u64>) -> str { if mb is .Some(m) { "${fixed(m.to_f64() / 1024.0, 1)}G" } else { "-" } }
+
+fn whole_gb(mb: u64) -> str { "${(mb.to_f64() / 1024.0).round().to_u64()}G" }
+
+/// `5.5G/16G`: free for `--mem` jobs now, then physical RAM.
+fn mem_cell(h: lb.api.HostInfo) -> str {
+    if h.mem_free_mb is .None { return "-" }
+    let room = gb(.Some(mem_room(h)))
+    if h.mem_total_mb is .Some(t) { "$room/${whole_gb(t)}" } else { room }
+}
+
+fn strip_all(s: str, prefix: str) -> str {
+    let s = s.clone()
+    while s.starts_with(prefix) { s = s[prefix.len()..].clone() }
+    s
+}
+
+/// `1/1 nvidia RTX 2070 SUPER 8G`: free/total, the vendor, then the model (`nvidia mixed` for
+/// different models, `mixed` for different vendors).
+fn gpu_cell(h: lb.api.HostInfo) -> str {
+    if h.gpus.is_empty() { return "-" }
+    let (same_vendor, same_model) = alike(h.gpus)
+    let g = h.gpus[0]
+    let vendor = if g.vendor is .Unknown { "" } else { "${g.vendor.name()} " }
+    let name = strip_all(strip_all(strip_all(g.name, "NVIDIA "), "GeForce "), "AMD ")
+    let model = if same_model { "$vendor$name ${whole_gb(g.mem_mb)}" } else if same_vendor { "${vendor}mixed" } else { "mixed" }
+    "${h.gpus_free}/${h.gpus.len()} $model"
+}
+
+/// Whether all have the vendor of the first, and its model too.
+fn alike(gpus: Vec<lb.api.GpuInfo>) -> (bool, bool) {
+    let vendor = true
+    let model = true
+    for i in 1..gpus.len() {
+        if gpus[i].vendor != gpus[0].vendor { vendor = false }
+        if gpus[i].name != gpus[0].name { model = false }
+    }
+    (vendor, vendor && model)
+}
+
+// ---- lb logs, cancel, drain, enable ----
+
+@derive(std.Json)
+struct LogsOut { id: str, output: str, state: lb.api.JobState }
+
+fn logs(ctx: Ctx, m: lb.clap.Matches) -> i32 needs { std.sys.Host } fails { Fail, lb.client.ClientError } {
+    let c = ctx.client()?
+    let id = m.str("id") ?? ""
+    let follow = m.flag("follow")
+    if ctx.json {
+        let j = c.job(id)?
+        if follow { j = c.wait(id)? }
+        print_json(LogsOut { id: j.id.clone(), state: j.state, output: tail(read_all_log(c, id)?) })
+        return lb.cli.exit.OK
+    }
+    let off: u64 = 0
+    loop {
+        // Following: the daemon holds the request until there is more.
+        let chunk = c.log_wait(id, off, if follow { lb.api.MAX_WAIT_MS } else { 0 }, .None)?
+        emit(false, chunk.data)
+        off = chunk.next_offset
+        if chunk.done || (!follow && chunk.data.is_empty()) { break }
+    }
+    if follow { eprintln("lb: ${job_summary(c.job(id)?)}") }
+    lb.cli.exit.OK
+}
+
+fn cancel(ctx: Ctx, ids: Vec<str>) -> i32 needs { std.sys.Host } fails { Fail, lb.client.ClientError } {
+    let c = ctx.client()?
+    let jobs: Vec<lb.api.Job> = []
+    for id in ids {
+        let j = c.cancel(id)?
+        if !ctx.json {
+            println(if j.state is .Running { "$id: cancel requested (was running on ${j.host.clone() ?? "?"})" } else { "$id: ${j.state.name()}" })
+        }
+        jobs.push(j)
+    }
+    if ctx.json { if jobs.len() == 1 { print_json(jobs[0]) } else { print_json(jobs) } }
+    lb.cli.exit.OK
+}
+
+fn set_host(ctx: Ctx, name: str, enabled: bool) -> i32 needs { std.sys.Host } fails { Fail, lb.client.ClientError } {
+    let c = ctx.client()?
+    let h = c.set_host(name, enabled)?
+    if ctx.json {
+        print_json(h)
+    } else {
+        println(if enabled { "$name: enabled" } else { "$name: drained (running jobs finish; `lb enable $name` to undo)" })
+    }
+    lb.cli.exit.OK
+}

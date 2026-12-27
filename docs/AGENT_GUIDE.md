@@ -1,4 +1,4 @@
-# lb (lb-blood) cheat sheet
+# lb (loadbearer) cheat sheet
 
 `lb` runs shell commands over SSH on whichever of your machines has free CPU, split by capacity; a daemon on this box schedules, you only use the CLI.
 

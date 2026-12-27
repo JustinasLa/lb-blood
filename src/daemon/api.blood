@@ -163,7 +163,7 @@ pub fn Daemon.set_enabled(d: Daemon, name: str, enabled: bool) -> lb.api.HostInf
         }
         // Written under the lock so two quick drain/enable calls land in order.
         if (try save_drained(d.state_dir, inner.drained)) is .Err(e) {
-            warn("cannot save drained.json, $name is not remembered across a restart: ${lb.transport.io_text(e)}")
+            warn("cannot save drained.json, $name is not remembered across a restart: ${lb.util.io_text(e)}")
         }
         (hi, inner.hosts[hi].info(now))
     })

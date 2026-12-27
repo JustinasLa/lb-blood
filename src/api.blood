@@ -107,7 +107,6 @@ impl std.Show for Secrets {
     }
 }
 
-pub fn Secrets.new() -> Secrets { Secrets { vars: Map.new() } }
 
 pub fn Secrets.masked(s: Secrets) -> Secrets {
     let vars: Map<str, str> = Map.new()

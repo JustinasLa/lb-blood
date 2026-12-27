@@ -1,0 +1,344 @@
+/// `lb doctor`: check everything an agent or human needs and print exact fixes.
+namespace lb.doctor
+
+// Fields in the order of their names: Rust prints them through `json!`, which sorts them.
+@derive(std.Json, Show)
+pub struct Check {
+    pub detail: str
+    @std.Json(omit_empty) pub fix: Option<str> = .None
+    pub name: str
+    pub ok: bool
+}
+
+@derive(std.Json)
+pub struct Checks { pub checks: Vec<Check>, pub ok: bool }
+
+fn check(name: str, ok: bool, move detail: str, move fix: Option<str>) -> Check {
+    Check { name: name.clone(), ok, detail, fix: if ok { .None } else { fix } }
+}
+
+pub fn all_ok(checks: Vec<Check>) -> bool {
+    for c in checks { if !c.ok { return false } }
+    true
+}
+
+/// Directories a non-login, non-interactive shell searches (no ~/.profile).
+const MINIMAL_PATH: [str; 6] = ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"]
+
+fn find_in(dirs: [str], name: str) -> Option<str> needs { std.sys.Fs } {
+    for d in dirs {
+        let p = std.path.join(d, name)
+        if lb.util.is_executable(p) { return .Some(p) }
+    }
+    .None
+}
+
+pub fn on_minimal_path(name: str) -> Option<str> needs { std.sys.Fs } { find_in(MINIMAL_PATH, name) }
+
+/// A string or a number in the daemon's `/health` answer.
+pub fn health_str(h: std.json.Value, key: str) -> Option<str> {
+    if h.get_view(key) is .Some(v) { v.as_str() } else { .None }
+}
+
+pub fn health_u64(h: std.json.Value, key: str) -> Option<u64> {
+    if h.get_view(key) is .Some(v) { v.as_u64() } else { .None }
+}
+
+/// Whether the daemon runs this build of lb: the same version and git commit, and (when it runs on
+/// this machine) not a binary that was replaced after it started.
+fn version_check(h: std.json.Value, base: str) -> Check needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let v = health_str(h, "version") ?? "?"
+    let build = lb.version.Build.from_health(h)
+    let differs = lb.version.mismatch(v, build) is .Some(_)
+    let detail = "lb ${lb.version.version()}, daemon ${lb.version.describe(v, build)}"
+    let stale = false
+    if lb.version.is_local_url(base) {
+        if health_u64(h, "pid") is .Some(pid) {
+            if health_u64(h, "started_ms") is .Some(started) {
+                if lb.version.stale_daemon(pid, started) is .Some(s) {
+                    stale = true
+                    detail.push("; ${s.describe()}")
+                }
+            }
+        }
+    }
+    let me: Option<str> = try { .Some(std.sys.Process.self_path()?) } catch { std.sys.IoError { .. } => .None }
+    let fix = lb.version.restart_fix(lb.util.read_opt(unit_path()), me)
+    check("version", !differs && !stale, detail, .Some(fix))
+}
+
+pub fn unit_path() -> str needs { std.sys.Env } {
+    std.path.join(lb.config.home_dir(), ".config/systemd/user/loadbearer.service")
+}
+
+/// What is wrong with an installed unit written by an older `lb`, if anything: such a unit kills the
+/// jobs on this machine at every restart, or drops `--secret` values.
+pub fn unit_problem(unit: str) -> Option<str> {
+    let stores_fds = false
+    for l in std.text.lines(unit) {
+        let line = l.trim()
+        if line == "KillMode=mixed" {
+            return .Some("the systemd unit stops the jobs on this machine at every daemon restart (KillMode=mixed)")
+        }
+        if line.starts_with("FileDescriptorStoreMax=") { stores_fds = true }
+    }
+    if stores_fds { return .None }
+    .Some("the systemd unit doesn't keep --secret values across a daemon restart (no FileDescriptorStoreMax)")
+}
+
+/// `lb doctor` warns below this much free disk (MB).
+const LOW_DISK_MB: u64 = 5 * 1024
+
+fn mb_text(mb: u64) -> str { "${std.text.fmt_f64_fixed_ties_even(mb.to_f64() / 1024.0, 1)} GB" }
+
+pub fn run(ctx: lb.cli.Ctx) -> i32 needs { std.sys.Host } {
+    let list = checks(ctx)
+    let ok = all_ok(list)
+    if ctx.json { lb.cli.print_json(Checks { ok, checks: list }) } else { print_text(list) }
+    if ok { 0 } else { 1 }
+}
+
+/// Print checks as `ok`/`FAIL` lines with their fixes, then a verdict.
+pub fn print_text(checks: Vec<Check>) needs { std.sys.Stdio } {
+    for c in checks {
+        lb.util.println("${if c.ok { "ok  " } else { "FAIL" }} ${c.name}: ${c.detail}")
+        if c.fix is .Some(f) { lb.util.println("     fix: $f") }
+    }
+    lb.util.println(if all_ok(checks) { "all good" } else { "some checks failed; run the fixes above" })
+}
+
+/// Every `lb doctor` check, without printing.
+pub fn checks(ctx: lb.cli.Ctx) -> Vec<Check> needs { std.sys.Host } {
+    let out: Vec<Check> = []
+
+    // Config
+    let cfg: Option<lb.config.Config> = .None
+    let loaded = try ctx.load_config()
+    match loaded {
+        .Ok(.Some(c)) => {
+            let detail = "${ctx.config_path} (${c.hosts.len()} hosts, listen ${listen_text(c)})"
+            out.push(check("config", true, detail, .None))
+            cfg = .Some(c.clone())
+        }
+        .Ok(.None) => out.push(check(
+            "config"
+            ctx.url is .Some(_)
+            "no config at ${ctx.config_path}"
+            .Some("lb init  # writes a starter config and starts the daemon")
+        ))
+        .Err(f) => out.push(check(
+            "config"
+            false
+            lb.util.first_line(f.msg)
+            .Some("fix the TOML in ${ctx.config_path}")
+        ))
+    }
+
+    // State dir: jobs.json holds --env values and the logs hold job output.
+    if cfg is .Some(c) { out.push(state_dir_check(c.state_path())) }
+
+    // PATH
+    out.push(path_check())
+
+    // ssh
+    let ssh = try std.sys.Process.run_status(lb.util.cmd("ssh", ["-V"]))
+    let ssh_ok = ssh is .Ok(o) && lb.util.ok(o)
+    out.push(check(
+        "ssh"
+        ssh_ok
+        if ssh_ok { "ssh client found" } else { "ssh not found" }
+        .Some("sudo apt install openssh-client")
+    ))
+
+    let hosts = daemon_checks(ctx, mut out)
+
+    // A unit installed by an older lb kills the jobs on this machine at every restart, and drops
+    // --secret values.
+    if lb.util.read_opt(unit_path()) is .Some(unit) {
+        let problem = unit_problem(unit)
+        out.push(check(
+            "service"
+            problem is .None
+            problem.clone() ?? "the systemd unit keeps running jobs and their --secret values across a restart"
+            .Some("lb init --keep-config  # installs the current unit")
+        ))
+    }
+
+    // Hosts
+    if hosts is .Some(hs) {
+        for h in hs { host_checks(h, mut out) }
+    } else if cfg is .Some(c) {
+        for h in c.hosts {
+            out.push(check("host:${h.name}", false, "unknown (daemon not reachable)", .Some("start the daemon first")))
+        }
+    }
+
+    // Tools: say which configured tools no probed host has.
+    if hosts is .Some(hs) {
+        if cfg is .Some(c) {
+            if tools_check(hs, c.probe_tools()) is .Some(t) { out.push(t.clone()) }
+        }
+    }
+
+    // Agents
+    let missing = lb.agents.missing_installs()
+    out.push(check(
+        "agents"
+        missing.is_empty()
+        if missing.is_empty() {
+            "loadbearer skill and instructions are installed for every agent found"
+        } else {
+            "missing or outdated: ${std.text.join(missing, ", ")}"
+        }
+        .Some("lb setup-agents")
+    ))
+    out
+}
+
+/// The listen address the way Rust prints a parsed one.
+fn listen_text(c: lb.config.Config) -> str {
+    try { c.listen_addr()?.text() } catch { lb.Fail { .. } => c.listen.clone() }
+}
+
+fn state_dir_check(dir: str) -> Check needs { std.sys.Fs } {
+    let open = lb.daemon.exposed_state_paths(dir)
+    let detail = "$dir is private"
+    if !open.is_empty() {
+        let names = open.slice(0, std.num.min(open.len(), 3))
+        if open.len() > 3 { names.push("and ${open.len() - 3} more") }
+        detail = "other local users can read job specs or logs: ${std.text.join(names, ", ")}"
+    }
+    check("state_dir", open.is_empty(), detail, .Some("chmod -R go-rwx $dir  # the daemon also does this when it starts"))
+}
+
+fn path_check() -> Check needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let dirs: Vec<str> = if std.sys.Env.var("PATH") is .Some(p) { p.split(":") } else { [] }
+    let in_path = find_in(dirs, "lb")
+    let in_min = on_minimal_path("lb")
+    let detail = "lb is not on PATH"
+    if in_path is .Some(p) {
+        detail = if in_min is .Some(m) {
+            "$p (minimal PATH: $m)"
+        } else {
+            "$p is on this PATH but not on the minimal PATH that non-login shells and agents get"
+        }
+    }
+    let exe = std.sys.Process.self_path() ?? "~/.local/bin/lb"
+    check("path", in_path is .Some(_) && in_min is .Some(_), detail, .Some("sudo ln -sf $exe /usr/local/bin/lb"))
+}
+
+/// The checks that ask the daemon. Returns its hosts, when it lists them.
+fn daemon_checks(ctx: lb.cli.Ctx, mut out: Vec<Check>) -> Option<Vec<lb.api.HostInfo>> needs { std.sys.Host } {
+    // The version check below reports a mismatch, so skip the client's own warning.
+    let c = try { ctx.client()? } catch {
+        f => {
+            out.push(check("daemon", false, f.msg.clone(), .None))
+            return .None
+        }
+    }
+    c.quiet_version_warning()
+    let up: Option<std.json.Value> = try c.health()
+    let .Some(h) = up else {
+        let fix = if lb.util.exists(unit_path()) {
+            "systemctl --user start loadbearer && journalctl --user -u loadbearer -n 30"
+        } else {
+            "lb init --keep-config  # installs and starts the systemd user service; or run `lb serve` in a terminal"
+        }
+        out.push(check("daemon", false, "not reachable at ${c.base()}", .Some(fix)))
+        return .None
+    }
+    out.push(check("daemon", true, "${c.base()} (version ${health_str(h, "version") ?? "?"})", .None))
+    out.push(version_check(h, c.base()))
+    // Whether queued --secret jobs outlive a restart. Run by hand (`none`) is a choice; under
+    // systemd without the store (`unavailable`) is a fault.
+    if health_str(h, "secret_store") is .Some(kind) {
+        out.push(check(
+            "secrets"
+            kind != "unavailable"
+            health_str(h, "secret_store_detail") ?? kind.clone()
+            .Some("lb init --keep-config  # installs the current unit and restarts the daemon with it")
+        ))
+    }
+    let hosts: Option<Vec<lb.api.HostInfo>> = try { .Some(c.hosts()?) } catch {
+        e => {
+            out.push(check("auth", false, lb.util.first_line("$e"), .Some("pass --token or set LB_TOKEN to the daemon's token")))
+            .None
+        }
+    }
+    if health_str(h, "state_dir") is .Some(dir) {
+        if health_u64(h, "state_dir_free_mb") is .Some(free) {
+            out.push(check(
+                "disk:daemon"
+                free >= LOW_DISK_MB
+                "${mb_text(free)} free for logs and state in $dir"
+                .Some("free up space on the disk that holds $dir (job logs are in its logs/ folder; `max_log_mb` caps each one)")
+            ))
+        }
+    }
+    hosts
+}
+
+fn host_checks(h: lb.api.HostInfo, mut out: Vec<Check>) {
+    let name = "host:${h.name}"
+    let online = h.status == lb.api.HostStatus.Online
+    if h.colab && !online {
+        // A Colab host is only there while its notebook runs.
+        out.push(check(name, true, "no Colab runtime connected (fine until you want one)", .None))
+        return
+    }
+    let detail = match h.status {
+        .Online => {
+            let drained = if h.enabled { "" } else { ", drained" }
+            let suspect = if h.suspect { ", suspect after a lost connection" } else { "" }
+            "online, ${h.cores ?? 0} cores, ${h.free} free$drained$suspect"
+        }
+        .Unknown => "not probed yet"
+        .Offline => "offline: ${h.last_error.clone() ?? "no answer"}"
+    }
+    let fix = if !h.enabled {
+        "lb enable ${h.name}"
+    } else if h.status == lb.api.HostStatus.Unknown {
+        "wait a few seconds for the first probe, then rerun `lb doctor`"
+    } else if h.ssh is .Some(a) {
+        if h.os == "windows" {
+            "check the machine is awake and on Tailscale, then: ssh -o BatchMode=yes $a 'C:\\PROGRA~1\\Git\\bin\\bash.exe -c \"nproc\"'"
+        } else {
+            "check the machine is up, then: ssh -o BatchMode=yes $a 'bash -c nproc'"
+        }
+    } else {
+        "check that bash works locally: bash -c nproc"
+    }
+    out.push(check(name, online && h.enabled && !h.suspect, detail, .Some(fix)))
+    if online && h.disk_free_mb is .Some(free) {
+        let low = h.disk_low || free < LOW_DISK_MB
+        let note = if h.disk_low { ", too little: no new jobs go here" } else { "" }
+        out.push(check(
+            "disk:${h.name}"
+            !low
+            "${mb_text(free)} free where jobs run$note"
+            .Some("free up space on ${h.name}'s disk that holds lb's base_dir (~/.loadbearer by default; old git mirrors are in its cache/ folder)")
+        ))
+    }
+}
+
+/// Where each configured tool was found, as tags for `--requires`. Only a note: a tool no host has
+/// is fine until a job needs it. `.None` until a host has been probed.
+fn tools_check(hosts: [lb.api.HostInfo], tools: [str]) -> Option<Check> {
+    let probed = false
+    for h in hosts { if h.cores is .Some(_) { probed = true } }
+    if tools.len() == 0 || !probed { return .None }
+    let parts: Vec<str> = []
+    let missing: Vec<str> = []
+    for t in tools {
+        let on: Vec<str> = []
+        for h in hosts { if h.tools.contains(t) { on.push(h.name.clone()) } }
+        if on.is_empty() { missing.push(t.clone()) } else { parts.push("$t on ${std.text.join(on, ",")}") }
+    }
+    let fix: Option<str> = .None
+    if !missing.is_empty() {
+        parts.push("no host has ${std.text.join(missing, ", ")} (--requires ${missing[0]} fails with exit 76)")
+        fix = .Some("install it on a host so the job shell finds it on PATH, or drop it from `tools` in the config")
+    }
+    // Still ok: the fix is only a hint.
+    .Some(Check { name: "tools", ok: true, detail: std.text.join(parts, "; "), fix })
+}

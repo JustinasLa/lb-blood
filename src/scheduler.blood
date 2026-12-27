@@ -75,11 +75,6 @@ pub struct GpuView {
 /// A whole GPU, in thousandths.
 pub const WHOLE_GPU: u32 = 1000
 
-/// An idle GPU with nothing of ours on it.
-pub fn GpuView.idle(vendor: lb.api.GpuVendor, mem_mb: u64) -> GpuView {
-    GpuView { vendor, mem_mb, free: true, open: true, share_used: 0, mem_room_mb: mem_mb }
-}
-
 /// Does a GPU with `mem_mb` (0 = unknown) have at least `need_mb`?
 pub fn GpuView.fits(mem_mb: u64, need_mb: u64) -> bool { mem_mb == 0 || mem_mb >= need_mb }
 

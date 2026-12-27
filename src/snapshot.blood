@@ -12,17 +12,6 @@ namespace lb.snapshot
 /// Largest snapshot pack lb sends (also the daemon's upload limit).
 pub const MAX_SNAPSHOT: u64 = 256 * 1024 * 1024
 
-pub struct Snapshot {
-    /// The snapshot commit's id.
-    pub commit: str
-    /// A git pack with every object the commit needs.
-    pub pack: Vec<u8>
-    /// Where `dir` is inside the repository ("" at the top), with a `/` at the end.
-    pub prefix: str
-    /// The repository's top directory.
-    pub top: str
-}
-
 /// A working-tree snapshot commit before packing, so callers can check if the daemon already has it
 /// before spending CPU running `git pack-objects`.
 @derive(Eq, Show)
@@ -159,11 +148,4 @@ pub fn pack(top: str, commit: str, base: Option<str>) -> Vec<u8> needs { std.sys
         fail lb.Fail.new("the snapshot is ${pack.len() >> 20} MB compressed, over the ${MAX_SNAPSHOT >> 20} MB limit for --here.\nFix: add large files to .gitignore, or commit and push them and use --repo URL --rev REV.")
     }
     pack
-}
-
-/// Snapshot the working tree of the git repository that contains `dir`.
-pub fn take(dir: str) -> Snapshot needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { lb.Fail } {
-    let p = prepare(dir)?
-    let bytes = pack(p.top, p.commit, .None)?
-    Snapshot { commit: p.commit.clone(), pack: move bytes, prefix: p.prefix.clone(), top: p.top.clone() }
 }

@@ -1,0 +1,231 @@
+namespace lb.cli
+
+/// What `args`, split at spaces, says after `lb`.
+fn parsed(args: str) -> lb.clap.Matches needs { std.sys.Env } fails { lb.clap.Stop } {
+    lb.clap.parse(lb.args.table(), args.split(" "))?
+}
+
+fn refused(args: str) -> bool needs { std.sys.Env } { (try parsed(args)) is .Err(_) }
+
+/// The job that `lb ARGS` asks for, with the command `x`.
+fn spec(args: str) -> lb.api.JobSpec needs { std.sys.Env } fails { lb.clap.Stop, lb.Fail } { JobOpts.of(parsed(args)?)?.spec("x") }
+
+fn host_with(gpus: str) -> lb.api.HostInfo fails { std.json.Bad } {
+    std.json.decode<lb.api.HostInfo>(r#"{
+        "name": "pc", "ssh": null, "os": "linux", "status": "online",
+        "enabled": true, "suspect": false, "cores": 8, "slots": null,
+        "reserve": 0, "used": 0, "running_jobs": 0, "external": 0, "free": 8,
+        "busy": 0.0, "mem_free_mb": null, "load1": null, "uname": null,
+        "tags": [], "last_error": null, "last_probe_secs_ago": 3,
+        "gpus": [GPUS], "gpus_free": 1}"#.replace("GPUS", gpus))?
+}
+
+fn gpu(vendor: str, name: str) -> str {
+    r#"{"index": 0, "vendor": "VENDOR", "name": "NAME", "mem_mb": 8192, "mem_used_mb": 0, "util": 0, "state": "free"}"#
+        .replace("VENDOR", vendor).replace("NAME", name)
+}
+
+test "gpu_cell names vendor and model" {
+    let nv = gpu("nvidia", "NVIDIA GeForce RTX 2070 SUPER")
+    assert gpu_cell(host_with(nv)?) == "1/1 nvidia RTX 2070 SUPER 8G"
+    let amd = gpu("amd", "AMD Radeon RX 7900 XTX")
+    assert gpu_cell(host_with(amd)?) == "1/1 amd Radeon RX 7900 XTX 8G"
+    let amd2 = gpu("amd", "AMD Instinct MI210")
+    assert gpu_cell(host_with("$amd, $amd2")?) == "1/2 amd mixed"
+    assert gpu_cell(host_with("$nv, $amd")?) == "1/2 mixed"
+    assert gpu_cell(host_with(gpu("unknown", "GPU"))?) == "1/1 GPU 8G"
+    // From a daemon that predates vendors.
+    assert gpu_cell(host_with(nv.replace(r#""vendor": "nvidia", "#, ""))?) == "1/1 nvidia RTX 2070 SUPER 8G"
+    assert gpu_cell(host_with("")?) == "-"
+}
+
+test "overload note says why" {
+    let h = std.json.decode<lb.api.HostInfo>(r#"{
+        "name": "contabo", "ssh": null, "os": "linux", "status": "online",
+        "enabled": true, "suspect": false, "cores": 8, "slots": null,
+        "reserve": 3, "used": 6, "running_jobs": 1, "external": 1, "free": 0,
+        "busy": 8.0, "mem_free_mb": null, "load1": 17.04, "uname": null,
+        "tags": [], "last_error": null, "last_probe_secs_ago": 3,
+        "overloaded": true, "cpu_pressure": 93.6}"#)?
+    assert overload_note(h) == "overloaded: load 17 on 8 cores, 94% CPU pressure"
+    h.load1 = .Some(8.53)
+    h.cpu_pressure = .None
+    assert overload_note(h) == "overloaded: load 8.5 on 8 cores"
+}
+
+test "durations" {
+    assert lb.args.parse_duration("90")? == 90
+    assert lb.args.parse_duration("10m")? == 600
+    assert lb.args.parse_duration("2h")? == 7200
+    assert (try lb.args.parse_duration("abc")) is .Err(_)
+    assert (try lb.args.parse_duration("0")) is .Err(_)
+}
+
+test "sizes" {
+    assert lb.args.parse_size("512M")? == 512
+    assert lb.args.parse_size("4G")? == 4096
+    assert lb.args.parse_size("4gb")? == 4096
+    assert lb.args.parse_size(" 4GiB ")? == 4096
+    assert lb.args.parse_size("1.5G")? == 1536
+    assert lb.args.parse_size("2T")? == 2 * 1024 * 1024
+    // Rounds up to whole MiB.
+    assert lb.args.parse_size("100K")? == 1
+    for bad in ["4", "G", "0G", "-1G", "4X", "", "nanG"] {
+        assert (try lb.args.parse_size(bad)) is .Err(_)
+    }
+}
+
+test "memory flags build the spec" {
+    provide { std.sys.Host } {
+        let s = spec("run --gpus 1 --mem 4G --gpu-mem 10G -- x")?
+        assert s.mem_mb == .Some(4096) && s.gpu_mem_mb == .Some(10240)
+        // Shares, and --gpu-mem alone, ask to share a GPU.
+        let s = spec("run --gpus 0.25 -- x")?
+        assert s.whole_gpus() == 0 && s.gpu_share_milli() == .Some(250)
+        let s = spec("run --gpu-mem 3G -- x")?
+        assert s.whole_gpus() == 0 && s.gpu_share_milli() == .Some(0) && s.gpu_mem_mb == .Some(3072)
+        let s = spec("run --gpus 2 --gpu-mem 3G -- x")?
+        assert s.whole_gpus() == 2 && s.gpu_share_milli() is .None
+        assert spec("run --gpus 0 -- x")?.gpu_share_milli() is .None
+        for bad in ["1.5", "-1", "x", "0.0001", "NaN", "inf"] { assert refused("run --gpus $bad -- x") }
+        for ok in ["batch --mem 1G f", "shard --mem 1G -n 2 -- x", "each --mem 1G -- x"] { assert !refused(ok) }
+    }
+}
+
+test "completions generate for every shell" {
+    for shell in ["bash", "elvish", "fish", "powershell", "zsh"] { assert completions(shell).contains("setup-agents") }
+}
+
+test "the man page renders" {
+    provide { std.sys.Host } {
+        let page = man_page()
+        assert page.contains(".TH lb 1")
+        assert page.contains("setup\\-agents")
+        assert !subcommand_names().contains("man")
+
+        let t = std.test.TempDir.with_prefix("lbman")?
+        defer std.test.TempDir.close_quiet(move t)
+        let sub = "${t.path()}/man1"
+        man_pages_to(sub)?
+        for page in ["lb.1", "lb-run.1", "lb-colab-setup.1", "lb-completions.1"] { assert lb.util.exists("$sub/$page") }
+        // A hidden command gets no page.
+        assert !lb.util.exists("$sub/lb-man.1")
+    }
+}
+
+/// What clap's `debug_assert` looks for that the table could get wrong.
+fn check_table(c: lb.clap.Cmd) {
+    let seen: Set<str> = Set.new()
+    for a in c.args {
+        for name in [a.id.clone(), "-${a.short}", "--${a.long}"] {
+            if name != "-" && name != "--" { assert seen.insert(name.clone()) }
+        }
+        assert !a.id.is_empty()
+    }
+    let names: Set<str> = Set.new()
+    for s in c.subs {
+        assert names.insert(s.name.clone())
+        check_table(s)
+    }
+}
+
+test "the command table is consistent" { check_table(lb.args.table()) }
+
+test "run accepts a command with or without dashes" {
+    provide { std.sys.Host } {
+        let m = parsed("run --cpus 2 -- echo -n hi")?
+        assert m.path == ["run"]
+        assert m.all("cmd") == ["echo", "-n", "hi"]
+        assert JobOpts.of(m)?.spec("x").cpus == .Some(2)
+        let m = lb.clap.parse(lb.args.table(), ["--json", "run", "uname -a"])?
+        assert m.flag("json")
+        assert m.all("cmd") == ["uname -a"]
+    }
+}
+
+test "job flags build the spec" {
+    provide { std.sys.Host, std.sys.Env.Overlay(std.sys.EnvPatch.new().set("LB_TEST_SECRET_FROM_ENV", "from-env")?) } {
+        let s = spec("shard -n 4 --requires linux,cargo --env A=1=2 --timeout 1m -- x")?
+        // Shards default to normal.
+        assert s.prio() is .Normal
+        assert s.require == ["linux", "cargo"]
+        assert spec("run --priority high x")?.priority == .Some(.High)
+        assert spec("batch --priority low x")?.priority == .Some(.Low)
+        assert refused("run --priority urgent x")
+        assert s.env.get("A")? == "1=2"
+        assert s.timeout_secs == .Some(60)
+        let s = spec("run --secret A=x=y --secret LB_TEST_SECRET_FROM_ENV -- x")?
+        assert !"$s".contains("x=y")
+        let secrets = s.secrets.clone() ?? lb.api.Secrets { vars: Map.new() }
+        assert secrets.vars.get("A")? == "x=y"
+        assert secrets.vars.get("LB_TEST_SECRET_FROM_ENV")? == "from-env"
+        assert s.env.is_empty()
+        let unset = try parsed("run --secret LB_TEST_UNSET_9 x")
+        assert unset is .Err(e) && e.text.contains("not set")
+        // -n or --auto
+        assert refused("shard -- x")
+    }
+}
+
+test "exit codes for states" {
+    let j = std.json.decode<lb.api.Job>(r#"{
+        "id": "x", "spec": {"command": "c"}, "state": "failed", "host": null,
+        "attempts": 1, "exit_code": 3, "error": null, "submitted_at": 0,
+        "started_at": null, "finished_at": null}"#)?
+    assert job_exit_code(j) == 3
+    j.state = .TimedOut
+    assert job_exit_code(j) == lb.cli.exit.TIMED_OUT
+    j.state = .Cancelled
+    assert job_exit_code(j) == lb.cli.exit.CANCELLED
+    j.state = .Error
+    j.error_kind = .Some("no_eligible_host")
+    assert job_exit_code(j) == lb.cli.exit.NO_HOST
+    j.error_kind = .Some("transport")
+    assert job_exit_code(j) == lb.cli.exit.LOST
+}
+
+test "every subcommand has examples" {
+    let root = lb.args.table()
+    for c in root.subs {
+        // clap adds `help` by itself.
+        if c.bare { continue }
+        assert c.after.contains("Examples:")
+        assert c.after.contains("lb ")
+    }
+    assert root.after.contains("lb guide")
+}
+
+// ---- Not in the original ----
+
+test "durations and sizes for people" {
+    assert fmt_secs(.None) == "-"
+    assert fmt_secs(.Some(59.94)) == "59.9s"
+    assert fmt_secs(.Some(61.25)) == "1m01s"
+    assert fmt_secs(.Some(7_230.0)) == "2h00m"
+    assert fmt_bytes(1023) == "1023 B"
+    assert fmt_bytes(3000) == "2.9 KB"
+    assert fmt_bytes(5 << 20) == "5.0 MB"
+}
+
+test "output lines get their prefix once they are complete" {
+    let buf = std.bytes.of_str("a\nb")
+    assert std.text.from_utf8_lossy(take_lines("[x] ", mut buf, false)) == "[x] a\n"
+    buf.push_str("c\n\nd")
+    assert std.text.from_utf8_lossy(take_lines("[x] ", mut buf, true)) == "[x] bc\n[x] \n[x] d\n"
+    assert buf.is_empty()
+    assert line_prefix("shard 3", .Some("pc")) == "[shard 3@pc] "
+    assert line_prefix("pc", .Some("pc")) == "[pc] "
+    assert line_prefix("2", .None) == "[2] "
+}
+
+test "tables line up by characters" {
+    assert table_text(["A", "B", "C"], [["é1", "x", "last "], ["1", "", ""]]) == "A   B  C\né1  x  last\n1\n"
+    assert truncate("a\nbcd", 5) == "a bcd"
+    assert truncate("abcdef", 5) == "abcd…"
+}
+
+test "the client goes where the daemon listens" {
+    assert dial_addr("0.0.0.0:17800") == "127.0.0.1:17800"
+    assert dial_addr("[::]:1") == "127.0.0.1:1"
+    assert dial_addr("100.1.2.3:4") == "100.1.2.3:4"
+}

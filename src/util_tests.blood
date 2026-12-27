@@ -1,0 +1,32 @@
+namespace lb.util
+
+test "debug_str escapes like Rust" {
+    assert lb.debug_str("pc") == "\"pc\""
+    assert lb.debug_str("a\"b\\c\n\t\r") == "\"a\\\"b\\\\c\\n\\t\\r\""
+    assert lb.debug_str("é\x1b\x7f\0") == "\"é\\u{1b}\\u{7f}\\0\""
+}
+
+test "clean paths" {
+    assert clean_path("/a//b/./c/") == "/a/b/c"
+    assert clean_path("./a/../b") == "./a/../b"
+    assert clean_path("/") == "/"
+}
+
+test "files" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("lb-util")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f = std.path.join(t.path(), "f")
+        assert !exists(f) && read_opt(f) is .None
+        write_file(f, "one", 0o600)?
+        write_file(f, "2", 0o600)?
+        assert read_opt(f) == .Some("2") && exists(f) && !is_dir(f) && !is_executable(f)
+        set_mode(f, 0o755)?
+        assert is_executable(f) && std.sys.Fs.lstat(f)?.mode & 0o7777 == 0o755
+        std.sys.Fs.symlink("nowhere", std.path.join(t.path(), "l"))?
+        assert !exists(std.path.join(t.path(), "l"))
+        let e = try std.sys.Fs.read(std.path.join(t.path(), "no"))
+        let text = if e is .Err(x) { io_text(x) } else { "" }
+        assert text == "No such file or directory (os error 2)"
+    }
+}

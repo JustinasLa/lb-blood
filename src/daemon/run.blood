@@ -525,7 +525,7 @@ fn open_session(d: Daemon, hi: u64, mux: u64, cfg: lb.config.HostConfig, prelude
             d.kid_started(s)
             .Open(mode, false, move s)
         }
-        .Err(e) => .Failed(if mode is .Oneshot { Outcome {} } else { Outcome.failed("cannot start transport: ${lb.transport.io_text(e)}") })
+        .Err(e) => .Failed(if mode is .Oneshot { Outcome {} } else { Outcome.failed("cannot start transport: ${lb.util.io_text(e)}") })
     }
 }
 
@@ -561,7 +561,7 @@ fn detect(d: Daemon, mux: u64, cfg: lb.config.HostConfig, prelude: str, nonce: s
     if cfg.os == .Windows && !cfg.is_local() && lb.transport.pump_command(cfg.shell_cmd()) is .Some(_) { ways.push(.Pump) }
     for launch in ways {
         match try lb.worker.Session.spawn(lb.transport.command(cfg, d.mux_dir(), .Job(mux), launch), nonce) {
-            .Err(e) => return .Unreachable(Outcome.failed("cannot start transport: ${lb.transport.io_text(e)}"))
+            .Err(e) => return .Unreachable(Outcome.failed("cannot start transport: ${lb.util.io_text(e)}"))
             .Ok(s) => {
                 d.kid_started(s)
                 if answers(mut s, prelude) ?? false { return .Stream(launch, move s) }
@@ -689,7 +689,7 @@ fn wait_for_job(d: Daemon, hi: u64, wid: u64, mut s: lb.worker.Session, bell: Be
 fn run_job(d: Daemon, hi: u64, mut s: lb.worker.Session, a: Assignment, prelude: Option<str>) -> (Outcome, bool) needs { World } {
     let log = lb.joblog.JobLog.open(d.log_path(a.job_id), d.out_cap()) catch {
         // Counts as started, so an idle worker isn't blamed for it.
-        e => return (Outcome { stderr: "cannot open log: ${lb.transport.io_text(e)}", started: true }, false)
+        e => return (Outcome { stderr: "cannot open log: ${lb.util.io_text(e)}", started: true }, false)
     }
     let out = OutRecv {}
     let run = Run { offset: a.offset }
@@ -860,7 +860,7 @@ fn on_event(d: Daemon, hi: u64, mut s: lb.worker.Session, a: Assignment, mut log
 fn send_wanted(d: Daemon, mut s: lb.worker.Session, a: Assignment, want: str, have: Option<str>) -> bool needs { World } {
     let res = if a.snapshot == .Some(want.clone()) { try send_snapshot(d, mut s, want, have) } else { try s.send("0\n") }
     if res is .Err(e) {
-        debug("sending snapshot${if have is .Some(_) { " delta" } else { "" }} failed: ${lb.transport.io_text(e)}", [.Str("job", a.job_id)])
+        debug("sending snapshot${if have is .Some(_) { " delta" } else { "" }} failed: ${lb.util.io_text(e)}", [.Str("job", a.job_id)])
         return false
     }
     true
