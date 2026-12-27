@@ -1,0 +1,78 @@
+namespace lb.snapshot
+
+/// A repository in `dir` with committed, staged, changed, untracked and ignored files. Other
+/// modules' tests use it too.
+pub fn test_repo(dir: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { lb.Fail, std.sys.IoError } {
+    let _ = git(dir, ["-c", "init.defaultBranch=main", "init", "-q"], [], "")?
+    std.sys.write_text("$dir/.gitignore", "ignored.txt\n")?
+    std.sys.write_text("$dir/tracked.txt", "committed\n")?
+    std.sys.Fs.create_dir("$dir/sub")?
+    std.sys.write_text("$dir/sub/staged.txt", "staged\n")?
+    let _ = git(dir, ["add", ".gitignore", "tracked.txt"], [], "")?
+    let _ = git(dir, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "one"], [], "")?
+    let _ = git(dir, ["add", "sub/staged.txt"], [], "")?
+    std.sys.write_text("$dir/tracked.txt", "changed\n")?
+    std.sys.write_text("$dir/untracked.txt", "new\n")?
+    std.sys.write_text("$dir/ignored.txt", "secret\n")?
+}
+
+fn git_out(dir: str, args: Vec<str>) -> str needs { std.sys.Env, std.sys.Process } fails { lb.Fail } { text(git(dir, args, [], "")?) }
+
+test "a snapshot has the working tree and leaves the repo alone" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("lb-snap")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path()
+        test_repo(d)?
+        let status = git_out(d, ["status", "--porcelain"])?
+        let head = git_out(d, ["rev-parse", "HEAD"])?
+        let refs = git_out(d, ["for-each-ref"])?
+
+        let s = take("$d/sub")?
+        assert is_commit_id(s.commit)
+        assert s.prefix == "sub/"
+        assert s.pack.view_of()[..4] == b"PACK"
+        assert git_out(d, ["ls-tree", "-r", "--name-only", s.commit.clone()])? == ".gitignore\nsub/staged.txt\ntracked.txt\nuntracked.txt"
+        assert git_out(d, ["show", "${s.commit}:tracked.txt"])? == "changed"
+        assert git_out(d, ["log", "-1", "--format=%an %ae %at %cn %ce %ct %P%n%B", s.commit.clone()])?
+            == "lb lb@localhost 946684800 lb lb@localhost 946684800 \nlb snapshot of $head plus uncommitted changes"
+        // Index, HEAD and refs are as they were; no stash.
+        assert git_out(d, ["status", "--porcelain"])? == status
+        assert git_out(d, ["rev-parse", "HEAD"])? == head
+        assert git_out(d, ["for-each-ref"])? == refs
+        // The same tree gives the same snapshot.
+        assert take(d)?.commit == s.commit
+        std.sys.write_text("$d/untracked.txt", "newer\n")?
+        let newer = take(d)?
+        assert newer.commit != s.commit
+        // Against a base, only what changed is packed: a commit, a tree and a blob.
+        let delta = pack(newer.top, newer.commit, .Some(s.commit.clone()))?
+        assert delta.view_of()[..12] == b"PACK\x00\x00\x00\x02\x00\x00\x00\x03"
+        assert newer.pack.view_of()[8..12] == b"\x00\x00\x00\x07"
+        // No temporary index is left behind.
+        for e in std.sys.Fs.list(std.sys.temp_dir())? { assert !e.name.starts_with("lb-index-${std.sys.Process.pid()}-") }
+    }
+}
+
+test "outside a repo is a clear error" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("lb-snap")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let e = (try take(t.path())).err()
+        assert e is .Some(f) && f.msg.starts_with("--here needs a git repository, and ${t.path()} is not inside one.\nFix: ")
+    }
+}
+
+test "commit ids" {
+    assert is_commit_id(std.text.repeat("a", 40)) && is_commit_id(std.text.repeat("0", 64))
+    for bad in ["", "abc", std.text.repeat("A", 40), std.text.repeat("g", 40), std.text.repeat("a", 41), "../${std.text.repeat("a", 37)}"] {
+        assert !is_commit_id(bad)
+    }
+}
+
+test "a git failure carries what git said" {
+    provide { std.sys.Host } {
+        let e = (try git("/", ["cat-file", "-p", "nope"], [], "")).err()
+        assert e is .Some(f) && f.msg.starts_with("git cat-file failed: fatal: ")
+    }
+}

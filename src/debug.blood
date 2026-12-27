@@ -1,0 +1,40 @@
+namespace lb
+
+/// `s` in double quotes with escapes, the way Rust's `{:?}` prints text: messages show tags and
+/// probe output like this. Characters Rust can't print come out as `\u{1b}`; outside ASCII only the
+/// common ones do (control, format, space and private-use characters, combining marks).
+pub fn debug_str(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        if c == '"' { out.push("\\\"") }
+        else if c == '\\' { out.push("\\\\") }
+        else if c == '\n' { out.push("\\n") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\t' { out.push("\\t") }
+        else if c == 0 { out.push("\\0") }
+        else if unprintable(c) {
+            out.push("\\u{")
+            out.push_hex_u64(c.to_u64(), 1)
+            out.push("}")
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+fn unprintable(c: u32) -> bool {
+    if c < 0x7f { return c < 0x20 }
+    c <= 0xa0 || c == 0xad || (c >= 0x300 && c <= 0x36f) || (c >= 0x200b && c <= 0x200f)
+        || (c >= 0x202a && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f) || (c >= 0xe000 && c <= 0xf8ff)
+        || (c >= 0xfe00 && c <= 0xfe0f) || c == 0xfeff || (c >= 0xfff0 && c <= 0xfffb)
+        || std.text.is_whitespace(std.text.Char(c))
+}
+
+/// A list of strings as Rust's `{:?}` prints it: `["a", "b"]`.
+pub fn debug_list(xs: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for x in xs { parts.push(debug_str(x)) }
+    "[${std.text.join(parts, ", ")}]"
+}
